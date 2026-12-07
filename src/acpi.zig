@@ -11,6 +11,9 @@ pub const Info = struct {
     ioapic_addr: u32 = 0,
     pm_timer_port: u16 = 0,
     pm_timer_32bit: bool = false,
+    mcfg_base: u64 = 0,
+    mcfg_bus_start: u8 = 0,
+    mcfg_bus_end: u8 = 0,
 };
 
 fn rd8(a: u64) u8 {
@@ -68,6 +71,21 @@ fn parseFadt(a: u64, info: *Info) void {
     info.pm_timer_32bit = rd32(a + 112) & (1 << 8) != 0; // FADT flags: TMR_VAL_EXT
 }
 
+/// PCI Firmware Spec section 4.1.2: MCFG allocation entries begin at offset 44 (16 bytes each).
+fn parseMcfg(a: u64, info: *Info) void {
+    const len = rd32(a + 4);
+    var p = a + 44;
+    while (p + 16 <= a + len) : (p += 16) {
+        const seg = rd16(p + 8);
+        if (seg == 0) {
+            info.mcfg_base = rd64(p);
+            info.mcfg_bus_start = rd8(p + 10);
+            info.mcfg_bus_end = rd8(p + 11);
+            return;
+        }
+    }
+}
+
 /// `rsdp` is the address of the RSDP copy inside the Multiboot2 info.
 pub fn parse(rsdp: u64) ?Info {
     if (!(rd8(rsdp) == 'R' and rd8(rsdp + 1) == 'S' and rd8(rsdp + 2) == 'D' and rd8(rsdp + 3) == ' ')) return null;
@@ -89,6 +107,7 @@ pub fn parse(rsdp: u64) ?Info {
         if (!checksumOk(t, rd32(t + 4))) continue;
         if (sigIs(t, "APIC")) parseMadt(t, &info);
         if (sigIs(t, "FACP")) parseFadt(t, &info);
+        if (sigIs(t, "MCFG")) parseMcfg(t, &info);
     }
     return info;
 }

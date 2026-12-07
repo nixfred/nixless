@@ -98,6 +98,26 @@ pub fn unmap4k(va: u64) void {
         : .{ .memory = true });
 }
 
+/// Ensure physical MMIO range `[pa, pa + len)` is identity-mapped uncached (PCD|PWT|RW|NX).
+/// Required for 64-bit PCI BARs placed above 4 GiB by OVMF (or ECAM outside mapped RAM).
+pub fn mapMmio(pa: u64, len: u64) void {
+    if (len == 0) return;
+    const start = pa & ~(LARGE - 1);
+    const end = (pa + len + LARGE - 1) & ~(LARGE - 1);
+    var va = start;
+    while (va < end) : (va += LARGE) {
+        const pd = pdFor(va);
+        const idx: usize = @intCast((va >> 21) & 511);
+        if (pd[idx] & P == 0) {
+            pd[idx] = va | RW | NX | PCD | PWT | P | PS;
+            asm volatile ("invlpg (%[a])"
+                :
+                : [a] "r" (va),
+                : .{ .memory = true });
+        }
+    }
+}
+
 pub fn cr3Value() u64 {
     return @intFromPtr(pml4);
 }

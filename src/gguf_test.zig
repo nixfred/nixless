@@ -9,6 +9,7 @@ test {
     _ = @import("tokenizer_test.zig");
     _ = @import("engine_test.zig");
     _ = @import("fw_test.zig");
+    _ = @import("net_test.zig");
 }
 
 const fixture: []const u8 = @embedFile("tiny.gguf");

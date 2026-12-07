@@ -93,13 +93,14 @@ isr_common:
 
 isr_noerr 64
 isr_noerr 65
+isr_noerr 66
 isr_noerr 255
 
 .section .rodata
 .align 8
 .global isr_irq_table
 isr_irq_table:
-    .quad isr_64, isr_65, isr_255
+    .quad isr_64, isr_65, isr_66, isr_255
 
 .align 8
 .global isr_table

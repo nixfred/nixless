@@ -105,6 +105,29 @@ pub inline fn inl(port: u16) u32 {
     );
 }
 
+pub inline fn outl(port: u16, value: u32) void {
+    asm volatile ("outl %[v], %[p]"
+        :
+        : [v] "{eax}" (value),
+          [p] "{dx}" (port),
+    );
+}
+
+pub inline fn inw(port: u16) u16 {
+    return asm volatile ("inw %[p], %[r]"
+        : [r] "={ax}" (-> u16),
+        : [p] "{dx}" (port),
+    );
+}
+
+pub inline fn outw(port: u16, value: u16) void {
+    asm volatile ("outw %[v], %[p]"
+        :
+        : [v] "{ax}" (value),
+          [p] "{dx}" (port),
+    );
+}
+
 pub inline fn enableInterrupts() void {
     asm volatile ("sti" ::: .{ .memory = true });
 }

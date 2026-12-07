@@ -1,12 +1,14 @@
 //! Local APIC (xAPIC MMIO) and its one-shot timer (PRD 0b: no periodic tick).
 //! Intel SDM Vol. 3 ch. 11. TSC-deadline mode when CPUID offers it, else the
 //! LAPIC counter in one-shot mode calibrated against the TSC.
+const std = @import("std");
 const cpu = @import("cpu.zig");
 const clock = @import("clock.zig");
 const serial = @import("serial.zig");
 
 pub const VEC_TIMER: u8 = 0x40;
 pub const VEC_WAKE: u8 = 0x41;
+pub const VEC_NET: u8 = 0x42;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 
 const REG_ID = 0x20;
@@ -23,7 +25,8 @@ const IA32_TSC_DEADLINE = 0x6E0;
 var base: u64 = 0xFEE00000;
 var deadline_mode = false;
 var counts_per_us: u64 = 0; // one-shot mode only
-pub var timer_fired: u64 = 0;
+pub var timer_fired = std.atomic.Value(u64).init(0);
+pub var net_irq_count = std.atomic.Value(u64).init(0);
 
 inline fn read(reg: u64) u32 {
     return @as(*volatile u32, @ptrFromInt(base + reg)).*;
@@ -119,6 +122,20 @@ pub fn icrFixed(vector: u8) u32 {
 }
 
 pub fn onTimer() void {
-    timer_fired += 1;
+    _ = timer_fired.fetchAdd(1, .release);
     eoi();
+}
+
+pub fn onNetIrq() void {
+    _ = net_irq_count.fetchAdd(1, .release);
+    eoi();
+}
+
+pub fn cancelTimer() void {
+    write(REG_LVT_TIMER, @as(u32, 0x10000) | VEC_TIMER);
+    if (deadline_mode) {
+        cpu.wrmsr(IA32_TSC_DEADLINE, 0);
+    } else {
+        write(REG_TIMER_INIT, 0);
+    }
 }

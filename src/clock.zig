@@ -8,6 +8,59 @@ const WINDOW_TICKS: u64 = PM_HZ / 50; // 20 ms
 
 pub var tsc_khz: u64 = 0;
 var tsc_at_entry: u64 = 0;
+var rtc_boot_epoch: u64 = 0;
+
+fn cmosRead(reg: u8) u8 {
+    cpu.outb(0x70, reg);
+    return cpu.inb(0x71);
+}
+
+fn bcdToBin(v: u8) u8 {
+    return (v & 0x0F) + ((v >> 4) * 10);
+}
+
+fn daysFromCivil(y_in: i64, m_in: i64, d: i64) i64 {
+    const y = y_in - @as(i64, if (m_in <= 2) 1 else 0);
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const mp: u64 = @intCast(m_in + @as(i64, if (m_in > 2) -3 else 9));
+    const doy: u64 = (153 * mp + 2) / 5 + @as(u64, @intCast(d)) - 1;
+    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+/// Read the CMOS RTC once at boot as UTC Unix epoch seconds (best effort, PRD section 7).
+pub fn readRtcBoot() void {
+    var spins: u32 = 0;
+    while ((cmosRead(0x0A) & 0x80) != 0 and spins < 100_000) : (spins += 1) cpu.pause();
+    var sec = cmosRead(0x00);
+    var min = cmosRead(0x02);
+    var hour = cmosRead(0x04);
+    var day = cmosRead(0x07);
+    var mon = cmosRead(0x08);
+    var year = cmosRead(0x09);
+    const reg_b = cmosRead(0x0B);
+    if ((reg_b & 0x04) == 0) {
+        sec = bcdToBin(sec);
+        min = bcdToBin(min);
+        hour = bcdToBin(hour & 0x7F) | (hour & 0x80);
+        day = bcdToBin(day);
+        mon = bcdToBin(mon);
+        year = bcdToBin(year);
+    }
+    if ((reg_b & 0x02) == 0 and (hour & 0x80) != 0) {
+        hour = ((hour & 0x7F) + 12) % 24;
+    }
+    if (mon == 0 or mon > 12 or day == 0 or day > 31) return;
+    const full_year: i64 = 2000 + @as(i64, year);
+    const days = daysFromCivil(full_year, mon, day);
+    if (days < 0) return;
+    rtc_boot_epoch = @as(u64, @intCast(days)) * 86400 + @as(u64, hour) * 3600 + @as(u64, min) * 60 + sec;
+}
+
+pub fn unixNow() u64 {
+    return rtc_boot_epoch + uptimeUs() / 1_000_000;
+}
 
 pub inline fn rdtsc() u64 {
     var lo: u32 = undefined;

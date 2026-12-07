@@ -17,9 +17,11 @@ const smp = @import("smp.zig");
 const cpuinfo = @import("cpuinfo.zig");
 const model = @import("model.zig");
 const infer = @import("infer.zig");
+const pci = @import("pci.zig");
+const server = @import("server.zig");
 
 fn timerFired() bool {
-    return lapic.timer_fired != 0;
+    return lapic.timer_fired.load(.acquire) != 0;
 }
 
 const sym = @import("sym.zig");
@@ -89,6 +91,8 @@ export fn kmain(mb2_info: u64) callconv(.c) noreturn {
 
     const a = (if (info.rsdp) |r| acpi.parse(r) else null) orelse @panic("E_NO_ACPI: no usable RSDP");
     acpi.print(&a);
+    pci.init(&a);
+    clock.readRtcBoot();
     if (!clock.calibrate(a.pm_timer_port, a.pm_timer_32bit)) @panic("E_NO_TSC: PM timer calibration failed");
     clock.print();
 
@@ -104,7 +108,10 @@ export fn kmain(mb2_info: u64) callconv(.c) noreturn {
 
     smp.start(&a);
     smp.parallelSumTest();
-    infer.runIfLoaded(gg);
+    infer.initIfLoaded(gg, info.cmdline);
     panicTest(build_options.panic_test);
+    if (!server.runIfNicPresent(info.cmdline)) {
+        infer.runSerialDemo();
+    }
     cpu.haltForever();
 }

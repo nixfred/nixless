@@ -1,11 +1,12 @@
-//! Kernel-side Qwen3 inference coordinator (M3): wires GGUF weights, BPE tokenizer,
-//! PMM-allocated arenas, SMP parallel dispatch, and the SIMD engine object.
+//! Kernel-side Qwen3 inference coordinator (M3 + M4): wires GGUF weights, BPE tokenizer,
+//! PMM-allocated arenas, SMP parallel dispatch, KV prefix reuse, and the SIMD engine object.
 //! Stays soft-float and SSE-free; crosses into engine.zig only via engine_abi.zig.
 const std = @import("std");
 const clock = @import("clock.zig");
 const cpu = @import("cpu.zig");
 const abi = @import("engine_abi.zig");
 const gguf = @import("gguf.zig");
+const http = @import("http.zig");
 const model = @import("model.zig");
 const pmm = @import("pmm.zig");
 const quant = @import("quant.zig");
@@ -17,16 +18,57 @@ extern fn nixless_engine_scratch_bytes(spec: *const abi.Spec) callconv(.c) usize
 extern fn nixless_engine_kv_bytes(spec: *const abi.Spec) callconv(.c) usize;
 extern fn nixless_engine_init(state: *anyopaque, spec: *const abi.Spec, scratch: [*]u8, scratch_len: usize, kv: [*]u8, kv_len: usize) callconv(.c) i32;
 extern fn nixless_engine_forward(state: *anyopaque, token: u32, pos: u32) callconv(.c) u32;
+extern fn nixless_engine_sample(state: *const anyopaque, temp_x1000: u32, top_p_x1000: u32, top_k: u32, rng_state: *u64) callconv(.c) u32;
+
+pub const MAX_KV_CTX: usize = 4096;
 
 var engine_state: [abi.STATE_BYTES]u8 align(64) = undefined;
 var layer_ptrs: [abi.MAX_LAYERS]abi.LayerPtrs = undefined;
 var tok: tokenizer.Tokenizer = undefined;
-var have_tok = false;
-var prompt_ids: [512]u32 = undefined;
+pub var engine_ready: bool = false;
+pub var have_tok: bool = false;
+pub var active_ctx: u32 = 0;
+pub var active_simd: abi.SimdKind = .scalar;
+pub var model_bytes: usize = 0;
+pub var ready_ms: u64 = 0;
+pub var boot_path: []const u8 = "grub";
+
+var model_name_buf: [64]u8 = undefined;
+var model_name_len: usize = 0;
+
+// KV cache prefix reuse tracker (PRD section 10.3)
+var kv_tokens: [MAX_KV_CTX]u32 = undefined;
+var kv_len: usize = 0;
+
+// Scratch token buffers (zero stack pressure)
+var prompt_ids: [MAX_KV_CTX]u32 = undefined;
 var gen_ids: [64]u32 = undefined;
+
+// Live Prometheus metrics (PRD section 12)
+pub var requests_total: u64 = 0;
+pub var prompt_tokens_total: u64 = 0;
+pub var generated_tokens_total: u64 = 0;
+pub var last_prefill_x10: u64 = 0;
+pub var last_decode_x10: u64 = 0;
 
 // Golden prompt verified 64/64 identical to default llama.cpp (F16 KV + flash attn) and F32 KV.
 const GOLDEN_PROMPT = "<|im_start|>user\nWhat is the Fibonacci sequence? Write the first 12 numbers and the recurrence relation.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+pub fn modelName() []const u8 {
+    return if (model_name_len > 0) model_name_buf[0..model_name_len] else "qwen3";
+}
+
+pub fn kvTokensUsed() usize {
+    return kv_len;
+}
+
+pub fn simdName(k: abi.SimdKind) []const u8 {
+    return switch (k) {
+        .avx512_vnni => "avx512-vnni",
+        .avx2 => "avx2",
+        .scalar => "scalar",
+    };
+}
 
 fn allocArena(bytes: usize, what: []const u8) []u8 {
     const frames = (bytes + pmm.FRAME - 1) / pmm.FRAME;
@@ -41,14 +83,6 @@ fn allocArena(bytes: usize, what: []const u8) []u8 {
         cpu.haltForever();
     };
     return @as([*]u8, @ptrFromInt(pa))[0 .. frames * pmm.FRAME];
-}
-
-fn simdName(k: abi.SimdKind) []const u8 {
-    return switch (k) {
-        .avx512_vnni => "avx512-vnni",
-        .avx2 => "avx2",
-        .scalar => "scalar",
-    };
 }
 
 fn pickSimd() abi.SimdKind {
@@ -70,19 +104,36 @@ fn pickMaxCtx(spec_template: *const abi.Spec, scratch_reserve: usize) u32 {
     return 0;
 }
 
+fn rateX10(tokens: u64, us: u64) u64 {
+    if (us == 0) return 0;
+    return tokens * 10_000_000 / us;
+}
+
 fn printRateX10(tokens: u64, us: u64) void {
     if (us == 0) {
         serial.write("inf");
         return;
     }
-    const x10 = tokens * 10_000_000 / us;
+    const x10 = rateX10(tokens, us);
     serial.dec(x10 / 10);
     serial.write(".");
     serial.dec(x10 % 10);
 }
 
-/// Initialize the Qwen3 engine (and tokenizer when present) and run the M3 verification pass.
-pub fn runIfLoaded(gg: *const gguf.Model) void {
+/// Initialize the Qwen3 engine and tokenizer when a Qwen3 GGUF is loaded.
+pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
+    if (std.mem.indexOf(u8, cmdline, "boot=nixless-fw") != null) {
+        boot_path = "nixless-fw";
+    } else {
+        boot_path = "grub";
+    }
+    model_bytes = gg.file.len;
+    if (gg.findString("general.name")) |nm| {
+        const n = @min(nm.len, model_name_buf.len);
+        @memcpy(model_name_buf[0..n], nm[0..n]);
+        model_name_len = n;
+    }
+
     if (!model.have_qwen) return;
     const w = &model.qwen;
     const c = w.cfg;
@@ -115,7 +166,7 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
         };
     }
 
-    const simd = pickSimd();
+    active_simd = pickSimd();
     var spec: abi.Spec = .{
         .n_layer = c.n_layer,
         .n_embd = c.n_embd,
@@ -127,7 +178,7 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
         .max_ctx = c.n_ctx_train,
         .rope_base_bits = @bitCast(c.rope_base),
         .eps_bits = @bitCast(c.eps),
-        .simd_kind = @intFromEnum(simd),
+        .simd_kind = @intFromEnum(active_simd),
         .tok_embd = gg.bytes(w.tok_embd).ptr,
         .out_norm = @ptrCast(gg.bytes(w.out_norm).ptr),
         .out = gg.bytes(w.out).ptr,
@@ -138,27 +189,29 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
     const max_ctx = pickMaxCtx(&spec, 16 * 1024 * 1024);
     if (max_ctx == 0) model.fatal("E_OOM", "not enough RAM for even 256-token KV cache");
     spec.max_ctx = max_ctx;
+    active_ctx = max_ctx;
 
     const scratch_len = nixless_engine_scratch_bytes(&spec);
-    const kv_len = nixless_engine_kv_bytes(&spec);
+    const kv_len_bytes = nixless_engine_kv_bytes(&spec);
     const scratch = allocArena(scratch_len, "engine scratch");
-    const kv = allocArena(kv_len, "kv cache");
+    const kv = allocArena(kv_len_bytes, "kv cache");
 
     if (nixless_engine_init(&engine_state, &spec, scratch.ptr, scratch.len, kv.ptr, kv.len) != 0) {
         model.fatal("E_SELFTEST", "engine init failed");
     }
 
-    const ready_ms = clock.uptimeUs() / 1000;
+    engine_ready = true;
+    ready_ms = clock.uptimeUs() / 1000;
     serial.write("engine: qwen3 ready in ");
     serial.dec(ready_ms);
     serial.write(" ms, simd ");
-    serial.write(simdName(simd));
+    serial.write(simdName(active_simd));
     serial.write(", cores ");
     serial.dec(smp.coreCount());
     serial.write(", ctx ");
     serial.dec(max_ctx);
     serial.write(" (kv ");
-    serial.dec(kv_len >> 20);
+    serial.dec(kv_len_bytes >> 20);
     serial.write(" MiB)\n");
 
     if (!have_tok) {
@@ -167,12 +220,14 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
         serial.write("infer: forward ok (no tokenizer), next token ");
         serial.dec(next_id);
         serial.write("\n");
-        return;
     }
+}
 
-    // 3. M3 greedy 64-token generation check on the loaded Qwen3 model.
+/// Serial M3 golden 64-token self-test (run at boot when no network server is taking over).
+pub fn runSerialDemo() void {
+    if (!engine_ready or !have_tok) return;
     const n_prompt = tok.encode(GOLDEN_PROMPT, &prompt_ids, true) catch model.fatal("E_TOKENIZER", "prompt encode failed");
-    if (n_prompt == 0 or n_prompt >= max_ctx) model.fatal("E_OOM", "prompt length exceeds max_ctx");
+    if (n_prompt == 0 or n_prompt >= active_ctx) model.fatal("E_OOM", "prompt length exceeds max_ctx");
     serial.write("infer: prefill ");
     serial.dec(n_prompt);
     serial.write(" tokens...\n");
@@ -182,9 +237,12 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
     var next_tok: u32 = 0;
     for (prompt_ids[0..n_prompt]) |tid| {
         next_tok = nixless_engine_forward(&engine_state, tid, pos);
+        kv_tokens[pos] = tid;
         pos += 1;
     }
+    kv_len = pos;
     const pre_us = clock.uptimeUs() - t_pre0;
+    last_prefill_x10 = rateX10(n_prompt, pre_us);
 
     serial.write("infer: prefill ");
     serial.dec(n_prompt);
@@ -205,12 +263,15 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
             serial.write(piece);
         } else |_| {}
         if (step + 1 < gen_ids.len) {
-            if (pos >= max_ctx) break;
+            if (pos >= active_ctx) break;
             next_tok = nixless_engine_forward(&engine_state, next_tok, pos);
+            kv_tokens[pos] = gen_ids[step];
             pos += 1;
         }
     }
+    kv_len = pos;
     const dec_us = clock.uptimeUs() - t_dec0;
+    last_decode_x10 = rateX10(generated, dec_us);
 
     serial.write("\ninfer: decode ");
     serial.dec(generated);
@@ -227,3 +288,134 @@ pub fn runIfLoaded(gg: *const gguf.Model) void {
     }
     serial.write("\n");
 }
+
+pub const TokenCallback = *const fn (ctx: usize, tok_id: u32, piece: []const u8) bool;
+
+pub const GenError = error{ NotReady, PromptTooLong, BadPrompt };
+
+pub const GenResult = struct {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    text_len: usize,
+    finish_reason: []const u8,
+    aborted: bool,
+    prefill_us: u64,
+    decode_us: u64,
+};
+
+fn isStopToken(id: u32) bool {
+    if (id == tok.eos_id) return true;
+    const kind = tok.tokenKind(id);
+    if (kind == @intFromEnum(tokenizer.TokenKind.control)) {
+        const s = tok.tokenBytes(id);
+        if (std.mem.eql(u8, s, "<|im_end|>") or std.mem.eql(u8, s, "<|endoftext|>")) return true;
+    }
+    return false;
+}
+
+/// Run one HTTP API inference request (with KV prefix reuse, sampling, stop strings, and optional streaming callback).
+pub fn generate(
+    prompt: []const u8,
+    params: *const http.ApiParams,
+    out_text: []u8,
+    out_ids: []u32,
+    on_tok: ?TokenCallback,
+    on_tok_ctx: usize,
+) GenError!GenResult {
+    if (!engine_ready or !have_tok) return error.NotReady;
+
+    const max_p = @min(active_ctx, MAX_KV_CTX);
+    const n_prompt = tok.encode(prompt, prompt_ids[0..max_p], true) catch |e| switch (e) {
+        error.OutputTooSmall => return error.PromptTooLong,
+        else => return error.BadPrompt,
+    };
+    if (n_prompt == 0) return error.BadPrompt;
+    if (n_prompt >= active_ctx) return error.PromptTooLong;
+
+    // KV prefix reuse (PRD 10.3): skip already-cached leading prompt tokens (always run final token for fresh logits).
+    var common: usize = 0;
+    const reuse_cap = @min(kv_len, n_prompt - 1);
+    while (common < reuse_cap and kv_tokens[common] == prompt_ids[common]) : (common += 1) {}
+
+    const t_pre0 = clock.uptimeUs();
+    var pos: u32 = @intCast(common);
+    while (pos < n_prompt) : (pos += 1) {
+        _ = nixless_engine_forward(&engine_state, prompt_ids[pos], pos);
+        kv_tokens[pos] = prompt_ids[pos];
+    }
+    kv_len = pos;
+    const pre_us = clock.uptimeUs() - t_pre0;
+    if (n_prompt > common) last_prefill_x10 = rateX10(n_prompt - common, pre_us);
+
+    var rng: u64 = if (params.seed == 0) 1 else params.seed;
+    const max_gen: usize = @min(@min(@as(usize, params.max_tokens), out_ids.len), active_ctx - pos);
+
+    const t_dec0 = clock.uptimeUs();
+    var text_len: usize = 0;
+    var gen_n: usize = 0;
+    var finish_reason: []const u8 = "length";
+    var aborted = false;
+    var piece_buf: [128]u8 = undefined;
+
+    for (0..max_gen) |step| {
+        const next_id = nixless_engine_sample(&engine_state, params.temp_x1000, params.top_p_x1000, params.top_k, &rng);
+        if (isStopToken(next_id)) {
+            finish_reason = "stop";
+            break;
+        }
+
+        const piece = tok.decodeToken(next_id, &piece_buf, true) catch "";
+        if (text_len + piece.len <= out_text.len) {
+            @memcpy(out_text[text_len .. text_len + piece.len], piece);
+            text_len += piece.len;
+        }
+        out_ids[gen_n] = next_id;
+        gen_n += 1;
+
+        // Check custom stop strings
+        var hit_stop = false;
+        for (0..params.stop_count) |si| {
+            const stop_s = params.stopSlice(si);
+            if (stop_s.len > 0 and text_len >= stop_s.len and std.mem.endsWith(u8, out_text[0..text_len], stop_s)) {
+                text_len -= stop_s.len;
+                finish_reason = "stop";
+                hit_stop = true;
+                break;
+            }
+        }
+
+        if (on_tok) |cb| {
+            if (!hit_stop and piece.len > 0) {
+                if (!cb(on_tok_ctx, next_id, piece)) {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        if (hit_stop) break;
+
+        if (step + 1 < max_gen and pos < active_ctx) {
+            _ = nixless_engine_forward(&engine_state, next_id, pos);
+            kv_tokens[pos] = next_id;
+            pos += 1;
+            kv_len = pos;
+        }
+    }
+    const dec_us = clock.uptimeUs() - t_dec0;
+
+    requests_total += 1;
+    prompt_tokens_total += n_prompt;
+    generated_tokens_total += gen_n;
+    if (gen_n > 0) last_decode_x10 = rateX10(gen_n, dec_us);
+
+    return .{
+        .prompt_tokens = n_prompt,
+        .completion_tokens = gen_n,
+        .text_len = text_len,
+        .finish_reason = finish_reason,
+        .aborted = aborted,
+        .prefill_us = pre_us,
+        .decode_us = dec_us,
+    };
+}
+

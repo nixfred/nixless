@@ -17,7 +17,7 @@ const Entry = extern struct {
 const Idtr = packed struct { limit: u16, base: u64 };
 
 extern const isr_table: [32]u64;
-extern const isr_irq_table: [3]u64;
+extern const isr_irq_table: [4]u64;
 
 var idt: [256]Entry align(16) = [_]Entry{.{}} ** 256;
 
@@ -42,7 +42,7 @@ pub fn init() void {
             .offset_hi = @truncate(h >> 32),
         };
     }
-    const irq_vectors = [3]u8{ lapic.VEC_TIMER, lapic.VEC_WAKE, lapic.VEC_SPURIOUS };
+    const irq_vectors = [4]u8{ lapic.VEC_TIMER, lapic.VEC_WAKE, lapic.VEC_NET, lapic.VEC_SPURIOUS };
     for (irq_vectors, 0..) |v, i| {
         const h = isr_irq_table[i];
         idt[v] = .{
@@ -95,6 +95,7 @@ export fn exception_dispatch(frame: *Frame) callconv(.c) void {
     switch (frame.vector) {
         lapic.VEC_TIMER => lapic.onTimer(),
         lapic.VEC_WAKE => lapic.eoi(),
+        lapic.VEC_NET => lapic.onNetIrq(),
         lapic.VEC_SPURIOUS => {}, // spurious: no EOI
         else => panic_mod.exceptionPanic(frame),
     }

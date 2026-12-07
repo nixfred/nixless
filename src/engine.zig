@@ -559,6 +559,112 @@ pub const State = struct {
         }
         return best_id;
     }
+    /// Sample next token from `self.logits` using integer-scaled temperature/top_p and top_k.
+    /// `temp_x1000 == 0` is exact greedy argmax (ties broken to lowest ID).
+    pub fn sample(self: *const State, temp_x1000: u32, top_p_x1000: u32, top_k_in: u32, rng_state: *u64) u32 {
+        const vocab = self.spec.vocab;
+        if (temp_x1000 == 0 or vocab <= 1) {
+            var best_id: u32 = 0;
+            var best_val: f32 = self.logits[0];
+            for (1..vocab) |i| {
+                if (self.logits[i] > best_val) {
+                    best_val = self.logits[i];
+                    best_id = @intCast(i);
+                }
+            }
+            return best_id;
+        }
+
+        // Fast bounded top-K selection (up to 64 candidates) -> O(vocab) with zero heap.
+        const MAX_K = 64;
+        const k: usize = @min(if (top_k_in == 0 or top_k_in > MAX_K) MAX_K else top_k_in, vocab);
+        var top_ids: [MAX_K]u32 = [_]u32{0} ** MAX_K;
+        var top_vals: [MAX_K]f32 = [_]f32{-std.math.inf(f32)} ** MAX_K;
+        var count: usize = 0;
+        var min_idx: usize = 0;
+        var min_val: f32 = -std.math.inf(f32);
+
+        for (0..vocab) |i| {
+            const v = self.logits[i];
+            if (count < k) {
+                top_ids[count] = @intCast(i);
+                top_vals[count] = v;
+                count += 1;
+                if (count == k) {
+                    min_idx = 0;
+                    min_val = top_vals[0];
+                    for (1..k) |j| {
+                        if (top_vals[j] < min_val) {
+                            min_val = top_vals[j];
+                            min_idx = j;
+                        }
+                    }
+                }
+            } else if (v > min_val) {
+                top_ids[min_idx] = @intCast(i);
+                top_vals[min_idx] = v;
+                min_idx = 0;
+                min_val = top_vals[0];
+                for (1..k) |j| {
+                    if (top_vals[j] < min_val) {
+                        min_val = top_vals[j];
+                        min_idx = j;
+                    }
+                }
+            }
+        }
+
+        // Insertion-sort descending by logit (ties to lowest token ID).
+        for (1..count) |i| {
+            const kv = top_vals[i];
+            const ki = top_ids[i];
+            var j = i;
+            while (j > 0 and (top_vals[j - 1] < kv or (top_vals[j - 1] == kv and top_ids[j - 1] > ki))) : (j -= 1) {
+                top_vals[j] = top_vals[j - 1];
+                top_ids[j] = top_ids[j - 1];
+            }
+            top_vals[j] = kv;
+            top_ids[j] = ki;
+        }
+
+        const inv_temp: f32 = 1000.0 / @as(f32, @floatFromInt(temp_x1000));
+        const max_l = top_vals[0];
+        var probs: [MAX_K]f32 = undefined;
+        var sum: f32 = 0.0;
+        for (0..count) |i| {
+            const e = math.expf((top_vals[i] - max_l) * inv_temp);
+            probs[i] = e;
+            sum += e;
+        }
+        if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
+
+        // Optional nucleus (top_p) truncation.
+        const top_p: f32 = if (top_p_x1000 == 0 or top_p_x1000 >= 1000) 1.0 else @as(f32, @floatFromInt(top_p_x1000)) / 1000.0;
+        var cut = count;
+        var cdf: f32 = 0.0;
+        for (0..count) |i| {
+            probs[i] /= sum;
+            cdf += probs[i];
+            if (cdf >= top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+
+        // SplitMix64 step -> uniform float in [0, cdf).
+        var z = rng_state.* +% 0x9E3779B97F4A7C15;
+        rng_state.* = z;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        z = z ^ (z >> 31);
+        const u: f32 = @as(f32, @floatFromInt(z >> 40)) * (1.0 / 16777216.0);
+        var r = u * cdf;
+        for (0..cut) |i| {
+            r -= probs[i];
+            if (r <= 0.0) return top_ids[i];
+        }
+        return top_ids[cut - 1];
+    }
 };
 
 comptime {
@@ -590,6 +696,17 @@ export fn nixless_engine_init(
 export fn nixless_engine_forward(state_mem: *anyopaque, token: u32, pos: u32) callconv(.c) u32 {
     const st: *State = @ptrCast(@alignCast(state_mem));
     return st.forward(token, pos);
+}
+
+export fn nixless_engine_sample(
+    state_mem: *const anyopaque,
+    temp_x1000: u32,
+    top_p_x1000: u32,
+    top_k: u32,
+    rng_state: *u64,
+) callconv(.c) u32 {
+    const st: *const State = @ptrCast(@alignCast(state_mem));
+    return st.sample(temp_x1000, top_p_x1000, top_k, rng_state);
 }
 
 export fn nixless_engine_logits(state_mem: *const anyopaque) callconv(.c) [*]const u32 {
