@@ -42,10 +42,10 @@ pub fn build(b: *std.Build) void {
     kmod.addAssemblyFile(b.path("src/ap.S"));
 
     const kernel = b.addExecutable(.{ .name = "nixless.elf", .root_module = kmod, .use_llvm = true });
-    // The SIMD self-tests need an assembler that accepts AVX2 and AVX-512, so they
-    // are their own object built for a richer CPU; the kernel proper stays SSE-free.
+    // The SIMD self-tests and Q8_0 asm kernels need an assembler that accepts AVX2,
+    // AVX-512 and VNNI, so they are their own object built for a richer CPU; the kernel stays SSE-free.
     var simd_on = std.Target.Cpu.Feature.Set.empty;
-    for ([_]F{ .avx, .avx2, .f16c, .avx512f, .avx512bw, .avx512vl }) |f| simd_on.addFeature(@intFromEnum(f));
+    for ([_]F{ .avx, .avx2, .fma, .f16c, .avx512f, .avx512bw, .avx512vl, .avx512vnni }) |f| simd_on.addFeature(@intFromEnum(f));
     const simd_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
         .os_tag = .freestanding,
@@ -55,8 +55,52 @@ pub fn build(b: *std.Build) void {
     const simd_mod = b.createModule(.{ .target = simd_target, .optimize = optimize });
     simd_mod.addAssemblyFile(b.path("src/simd.S"));
     kmod.addObject(b.addObject(.{ .name = "simd", .root_module = simd_mod }));
+
+    // Inference engine object (PRD M3): AVX2 + FMA + F16C, hard-float, behind the
+    // integer/pointer C ABI in engine_abi.zig so the kernel stays SSE-free.
+    var eng_on = std.Target.Cpu.Feature.Set.empty;
+    for ([_]F{ .avx, .avx2, .fma, .f16c }) |f| eng_on.addFeature(@intFromEnum(f));
+    const eng_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+        .cpu_features_add = eng_on,
+    });
+    const eng_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine.zig"),
+        .target = eng_target,
+        .optimize = .ReleaseFast,
+        .code_model = .small,
+        .red_zone = false,
+        .single_threaded = true,
+        .unwind_tables = .none,
+        .omit_frame_pointer = false,
+    });
+    kmod.addObject(b.addObject(.{ .name = "engine", .root_module = eng_mod, .use_llvm = true }));
     kernel.setLinkerScript(b.path("linker.ld"));
     b.installArtifact(kernel);
+
+    // Nixless BIOS firmware (PRD section 4, M5): 256 KiB flat ROM with reset vector at 0xFFFFFFF0.
+    const fw_mod = b.createModule(.{
+        .root_source_file = b.path("fw/main.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .code_model = .small,
+        .red_zone = false,
+        .single_threaded = true,
+        .unwind_tables = .none,
+        .omit_frame_pointer = false,
+    });
+    fw_mod.addImport("build_options", opts.createModule());
+    fw_mod.addAssemblyFile(b.path("fw/reset.S"));
+    const fw_elf = b.addExecutable(.{ .name = "nixless-fw.elf", .root_module = fw_mod, .use_llvm = true });
+    fw_elf.entry = .{ .symbol_name = "_reset" };
+    fw_elf.setLinkerScript(b.path("fw/firmware.ld"));
+    const fw_bin = b.addObjCopy(fw_elf.getEmittedBin(), .{ .format = .bin });
+    const fw_step = b.step("firmware", "Build zig-out/bin/nixless-fw.bin (256 KiB QEMU q35 BIOS ROM)");
+    fw_step.dependOn(&b.addInstallBinFile(fw_bin.getOutput(), "nixless-fw.bin").step);
+    fw_step.dependOn(&b.addInstallArtifact(fw_elf, .{}).step);
+    fw_step.dependOn(&b.addInstallArtifact(kernel, .{}).step);
 
     // Hybrid ISO (SeaBIOS and OVMF): GRUB 2 + Multiboot2.
     const iso_tree = b.addWriteFiles();
@@ -77,17 +121,23 @@ pub fn build(b: *std.Build) void {
     const iso_step = b.step("iso", "Build zig-out/nixless.iso (needs grub-mkrescue, xorriso, mtools)");
     iso_step.dependOn(&b.addInstallFile(iso, "nixless.iso").step);
 
-    // Host-side parser tests: zig build test
+    // Host-side parser, tokenizer and engine tests: zig build test
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/gguf_test.zig"),
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
     });
+    const host_simd_mod = b.createModule(.{ .target = simd_target, .optimize = .ReleaseFast });
+    host_simd_mod.addAssemblyFile(b.path("src/simd.S"));
+    test_mod.addObject(b.addObject(.{ .name = "host_simd", .root_module = host_simd_mod }));
+    const fw_pkg = b.createModule(.{ .root_source_file = b.path("fw/pkg.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    test_mod.addImport("fw_pkg", fw_pkg);
     for ([_][]const u8{ "tiny", "mini-qwen3", "bad-arch", "qwen3-no-hparams", "qwen3-bad-shape", "qwen3-missing" }) |name| {
         test_mod.addAnonymousImport(b.fmt("{s}.gguf", .{name}), .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}.gguf", .{name})) });
     }
-    const tests = b.addTest(.{ .root_module = test_mod });
-    const test_step = b.step("test", "Run the host-side GGUF parser tests");
+    const test_filter = b.option([]const u8, "filter", "Filter host tests by substring");
+    const tests = b.addTest(.{ .root_module = test_mod, .use_llvm = true, .filters = if (test_filter) |f| &.{f} else &.{} });
+    const test_step = b.step("test", "Run the host-side parser, tokenizer, SIMD and inference tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 

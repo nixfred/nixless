@@ -143,4 +143,15 @@ pub fn selfTest(m: *const gguf.Model) void {
         serial.write(if (same) "matmul: avx2 kernel bit-identical to the reference\n" else "matmul: avx2 kernel DIFFERS from the reference\n");
         if (!same) fatal("E_SELFTEST", "q8_0 avx2 kernel differs from the reference");
     } else serial.write("matmul: avx2 not available, reference only\n");
+
+    if (quant.haveAvx512Vnni()) {
+        var y5: [256]f32 = undefined;
+        const sum5 = quant.matvecQ8Avx512Vnni(m.bytes(w), rows, cols, act[0..nb], &y5);
+        var same5 = sum5 == sum;
+        for (0..rows) |r| {
+            if (@as(u32, @bitCast(y5[r])) != @as(u32, @bitCast(yf[r]))) same5 = false;
+        }
+        serial.write(if (same5) "matmul: avx512-vnni kernel bit-identical to the reference\n" else "matmul: avx512-vnni kernel DIFFERS from the reference\n");
+        if (!same5) fatal("E_SELFTEST", "q8_0 avx512-vnni kernel differs from the reference");
+    }
 }

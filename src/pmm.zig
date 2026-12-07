@@ -1,5 +1,6 @@
 //! Physical frame allocator: one bit per 4 KiB frame (set = used).
 //! Memory below 1 MiB stays reserved (AP trampoline, BIOS areas later).
+const std = @import("std");
 const mb2 = @import("mb2.zig");
 const serial = @import("serial.zig");
 
@@ -23,8 +24,10 @@ inline fn setFree(f: u64) void {
 }
 
 fn reserve(base: u64, len: u64) void {
+    if (len == 0) return;
     var f = base / FRAME;
-    const end = (base + len + FRAME - 1) / FRAME;
+    const end_bytes = std.math.add(u64, base, len) catch std.math.maxInt(u64);
+    const end = if (end_bytes > std.math.maxInt(u64) - (FRAME - 1)) frames else (end_bytes + FRAME - 1) / FRAME;
     while (f < end and f < frames) : (f += 1) {
         if (!isUsed(f)) {
             setUsed(f);
@@ -40,16 +43,19 @@ pub fn init(info: mb2.Info) void {
 
     var top: u64 = 0;
     for (info.mmap) |r| {
-        if (r.kind == @intFromEnum(mb2.MemType.available) and r.base + r.length > top) top = r.base + r.length;
+        if (r.kind != @intFromEnum(mb2.MemType.available)) continue;
+        const r_end = std.math.add(u64, r.base, r.length) catch continue;
+        if (r_end > top) top = r_end;
     }
     frames = (top + FRAME - 1) / FRAME;
     const bitmap_bytes = (((frames + 63) / 64) * 8 + FRAME - 1) & ~(FRAME - 1);
 
-    // Put the bitmap in the first usable region above the kernel and the boot info.
+    // Put the bitmap in the first usable region below 4 GiB above the kernel, boot info,
+    // and any modules that sit below 4 GiB. (Modules above 4 GiB are reserved below.)
     var floor = kend;
-    if (info.base + info_total > floor) floor = info.base + info_total;
+    if (info.base + info_total > floor and info.base + info_total < 0x1_0000_0000) floor = info.base + info_total;
     for (info.modules[0..info.module_count]) |m| {
-        if (m.end > floor) floor = m.end;
+        if (m.end < 0x1_0000_0000 and m.end > floor) floor = m.end;
     }
     floor = (floor + FRAME - 1) & ~(FRAME - 1);
     var placed = false;
@@ -94,20 +100,17 @@ pub fn init(info: mb2.Info) void {
 
 /// A zeroed frame below 4 GiB (page tables early on are reached by identity).
 pub fn alloc() ?u64 {
+    const limit = @min(frames, 0x1_0000_0000 / FRAME);
+    if (limit == 0) return null;
     var scanned: u64 = 0;
-    var f = hint;
-    while (scanned < frames) : (scanned += 1) {
-        if (f >= frames) f = 0;
+    var f = if (hint < limit) hint else 0;
+    while (scanned < limit) : (scanned += 1) {
+        if (f >= limit) f = 0;
         if (!isUsed(f)) {
             setUsed(f);
             free_frames -= 1;
-            hint = f + 1;
+            hint = if (f + 1 < limit) f + 1 else 0;
             const pa = f * FRAME;
-            if (pa >= 0x1_0000_0000) {
-                setFree(f);
-                free_frames += 1;
-                return null;
-            }
             const p: [*]volatile u64 = @ptrFromInt(pa);
             for (0..512) |i| p[i] = 0;
             return pa;
@@ -119,9 +122,34 @@ pub fn alloc() ?u64 {
 
 /// `n` physically contiguous frames below 4 GiB, not zeroed. Returns the base.
 pub fn allocContig(n: u64) ?u64 {
+    if (n == 0) return null;
     var f: u64 = 256; // skip low 1 MiB
     const limit = @min(frames, 0x1_0000_0000 / FRAME);
     while (f + n <= limit) {
+        var ok = true;
+        var k: u64 = 0;
+        while (k < n) : (k += 1) {
+            if (isUsed(f + k)) {
+                f = f + k + 1;
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            k = 0;
+            while (k < n) : (k += 1) setUsed(f + k);
+            free_frames -= n;
+            return f * FRAME;
+        }
+    }
+    return null;
+}
+
+/// `n` physically contiguous frames anywhere in mapped RAM (below or above 4 GiB), not zeroed.
+pub fn allocContigAny(n: u64) ?u64 {
+    if (n == 0) return null;
+    var f: u64 = 256; // skip low 1 MiB
+    while (f + n <= frames) {
         var ok = true;
         var k: u64 = 0;
         while (k < n) : (k += 1) {

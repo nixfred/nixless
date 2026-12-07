@@ -128,6 +128,42 @@ long_entry:
     hlt
     jmp .Lkmain_returned
 
+# Direct 64-bit entry for Nixless firmware (PRD 4.2 step 10):
+# CPU is already in 64-bit long mode with paging on and RDI = Multiboot2-format info ptr.
+# Load the kernel's own GDT (CS=0x08, DS/ES/SS=0x10) so we never depend on the firmware ROM GDT,
+# switch onto the kernel's own guarded boot stack, and enter kmain.
+.global _start64
+_start64:
+    cli
+    cld
+    mov rsp, offset boot_stack_top
+    lgdt [rip + gdt_ptr64]
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor eax, eax
+    mov fs, ax
+    mov gs, ax
+    push 0x08
+    lea rax, [rip + .Lstart64_cs]
+    push rax
+    retfq
+.Lstart64_cs:
+    xor ebp, ebp
+    call kmain
+    jmp .Lkmain_returned
+
+# ELF note advertising _start64 so Nixless firmware never hard-codes the entry address.
+.section .note.nixless, "a"
+.align 4
+    .long 8                     # namesz ("NIXLESS\0")
+    .long 8                     # descsz (u64 entry address)
+    .long 1                     # type: NIXLESS_NOTE_ENTRY64
+    .asciz "NIXLESS"
+    .align 4
+    .quad _start64
+
 .section .boot.rodata, "a"
 msg_magic: .asciz "nixless: FATAL E_BAD_BOOT_MAGIC: not entered by a Multiboot2 loader\n"
 msg_nolm:  .asciz "nixless: FATAL E_NO_LONGMODE: CPU has no long mode\n"
@@ -135,12 +171,16 @@ msg_nolm:  .asciz "nixless: FATAL E_NO_LONGMODE: CPU has no long mode\n"
 .align 8
 gdt:
     .quad 0x0000000000000000
-    .quad 0x00AF9A000000FFFF    # 0x08: 64-bit code
-    .quad 0x00CF92000000FFFF    # 0x10: data
+    .quad 0x00AF9B000000FFFF    # 0x08: 64-bit code (Accessed pre-set for RO .boot.rodata)
+    .quad 0x00CF93000000FFFF    # 0x10: data (Accessed pre-set)
 gdt_end:
 gdt_ptr:
     .word gdt_end - gdt - 1
     .long gdt
+.align 8
+gdt_ptr64:
+    .word gdt_end - gdt - 1
+    .quad gdt
 
 .section .bss
 .align 4096

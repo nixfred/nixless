@@ -12,7 +12,9 @@ pub const BLOCK = 32;
 pub const BLOCK_BYTES = 34;
 
 /// An activation block as the kernels use it (not a file format).
-pub const ActBlock = extern struct { d: f32, q: [BLOCK]i8 };
+/// `bias` holds `128 * sum(q[0..32])`, precomputed once per activation block so the
+/// AVX-512 VNNI kernel can compute exact signed dot products via `vpdpbusd(w ^ 0x80, x) - bias`.
+pub const ActBlock = extern struct { d: f32, bias: i32, q: [BLOCK]i8 };
 
 pub fn f16ToF32(bits: u16) f32 {
     const h: f16 = @bitCast(bits);
@@ -47,7 +49,13 @@ pub fn quantizeRow(x: []const f32, out: []ActBlock) void {
         const d = amax / 127.0;
         const id: f32 = if (d != 0) 1.0 / d else 0;
         b.d = f16ToF32(f32ToF16Bits(d));
-        for (src, 0..) |v, j| b.q[j] = @intCast(roundAway(v * id));
+        var qsum: i32 = 0;
+        for (src, 0..) |v, j| {
+            const qi = roundAway(v * id);
+            b.q[j] = @intCast(qi);
+            qsum += qi;
+        }
+        b.bias = qsum * 128;
     }
 }
 
@@ -79,11 +87,17 @@ pub fn matvecQ8(w: []const u8, rows: usize, cols: usize, x: []const ActBlock, y:
     return checksum;
 }
 
-extern fn q8_row_dot_avx2(w: [*]const u8, x: [*]const ActBlock, nb: usize, isum: *i64) u32;
+extern fn q8_row_dot_avx2(w: [*]const u8, x: [*]const ActBlock, nb: usize, isum: ?*i64) u32;
+extern fn q8_row_dot_avx512vnni(w: [*]const u8, x: [*]const ActBlock, nb: usize, isum: ?*i64) u32;
 
 /// The AVX2 kernel needs AVX2 and F16C state enabled on this CPU.
 pub fn haveAvx2() bool {
     return cpuinfo.features.avx2 and cpuinfo.features.f16c and cpuinfo.xcr0 & 0x4 != 0;
+}
+
+/// The AVX-512 VNNI kernel needs AVX512F + AVX512VL + AVX512VNNI + F16C + ZMM state enabled.
+pub fn haveAvx512Vnni() bool {
+    return cpuinfo.features.avx512f and cpuinfo.features.avx512vl and cpuinfo.features.avx512vnni and cpuinfo.features.f16c and (cpuinfo.xcr0 & 0xE6) == 0xE6;
 }
 
 /// Same contract and same bits as `matvecQ8`, using the AVX2 kernel.
@@ -92,5 +106,14 @@ pub fn matvecQ8Avx2(w: []const u8, rows: usize, cols: usize, x: []const ActBlock
     std.debug.assert(w.len == rows * nb * BLOCK_BYTES and x.len == nb and y.len >= rows);
     var checksum: i64 = 0;
     for (0..rows) |r| y[r] = @bitCast(q8_row_dot_avx2(w[r * nb * BLOCK_BYTES ..].ptr, x.ptr, nb, &checksum));
+    return checksum;
+}
+
+/// Same contract and same bits as `matvecQ8`, using the 512-bit AVX-512 VNNI kernel.
+pub fn matvecQ8Avx512Vnni(w: []const u8, rows: usize, cols: usize, x: []const ActBlock, y: []f32) i64 {
+    const nb = cols / BLOCK;
+    std.debug.assert(w.len == rows * nb * BLOCK_BYTES and x.len == nb and y.len >= rows);
+    var checksum: i64 = 0;
+    for (0..rows) |r| y[r] = @bitCast(q8_row_dot_avx512vnni(w[r * nb * BLOCK_BYTES ..].ptr, x.ptr, nb, &checksum));
     return checksum;
 }

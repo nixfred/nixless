@@ -6,6 +6,9 @@ const gguf = @import("gguf.zig");
 
 test {
     _ = @import("qwen3_test.zig");
+    _ = @import("tokenizer_test.zig");
+    _ = @import("engine_test.zig");
+    _ = @import("fw_test.zig");
 }
 
 const fixture: []const u8 = @embedFile("tiny.gguf");

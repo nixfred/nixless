@@ -27,7 +27,7 @@ pub const Tensor = struct {
     nbytes: u64,
     pub fn elements(self: Tensor) u64 {
         var n: u64 = 1;
-        for (self.ne[0..self.n_dims]) |d| n *= d;
+        for (self.ne[0..self.n_dims]) |d| n *|= d;
         return n;
     }
 };
@@ -118,6 +118,8 @@ fn skipValue(r: *Reader, t: u32, depth: u32) Error!void {
                 const total = std.math.mul(u64, sz, n) catch return error.Truncated;
                 _ = try r.take(total);
             } else {
+                // Every non-scalar element (string or nested array) consumes at least 8 bytes.
+                if (n > (r.buf.len - r.pos) / 8) return error.Truncated;
                 var i: u64 = 0;
                 while (i < n) : (i += 1) try skipValue(r, et, depth + 1);
             }
@@ -148,7 +150,10 @@ fn readValue(r: *Reader, t: u32) Error!Value {
             var i: u64 = 0;
             if (scalarSize(et)) |sz| {
                 _ = try r.take(std.math.mul(u64, sz, n) catch return error.Truncated);
-            } else while (i < n) : (i += 1) try skipValue(r, et, 1);
+            } else {
+                if (n > (r.buf.len - r.pos) / 8) return error.Truncated;
+                while (i < n) : (i += 1) try skipValue(r, et, 1);
+            }
             break :blk .{ .array = .{ .elem = et, .count = n, .start = start } };
         },
         10 => .{ .uint = try r.int(u64) },
@@ -176,9 +181,15 @@ pub const Model = struct {
         return null;
     }
 
-    /// The tensor's bytes, inside the file.
+    /// The tensor's bytes, inside the file (returns empty slice if unsupported/out-of-range).
     pub fn bytes(self: *const Model, t: *const Tensor) []const u8 {
-        return self.file[self.data_start + @as(usize, @intCast(t.offset)) ..][0..@intCast(t.nbytes)];
+        if (t.nbytes == 0) return &.{};
+        const off = std.math.cast(usize, t.offset) orelse return &.{};
+        const len = std.math.cast(usize, t.nbytes) orelse return &.{};
+        const start = std.math.add(usize, self.data_start, off) catch return &.{};
+        const end = std.math.add(usize, start, len) catch return &.{};
+        if (end > self.file.len) return &.{};
+        return self.file[start..end];
     }
 
     /// Look a metadata key up. Linear scan: used at load time, not per token.
@@ -217,6 +228,59 @@ pub const Model = struct {
             .uint => |u| u,
             else => null,
         };
+    }
+
+    pub fn findBool(self: *const Model, key: []const u8) ?bool {
+        const v = self.find(key) orelse return null;
+        return switch (v) {
+            .boolean => |b| b,
+            else => null,
+        };
+    }
+
+    /// Iterate a metadata array of strings (`elem == 8`) in place, zero copies.
+    pub fn stringArray(self: *const Model, key: []const u8) ?StringArrayIter {
+        const v = self.find(key) orelse return null;
+        return switch (v) {
+            .array => |a| if (a.elem == 8) .{ .r = .{ .buf = self.file, .pos = a.start }, .remaining = a.count } else null,
+            else => null,
+        };
+    }
+
+    /// Raw bytes of a metadata array of i32 (`elem == 5`) or u32 (`elem == 4`).
+    pub fn int32Array(self: *const Model, key: []const u8) ?Int32Array {
+        const v = self.find(key) orelse return null;
+        return switch (v) {
+            .array => |a| blk: {
+                if (a.elem != 4 and a.elem != 5) break :blk null;
+                const count = std.math.cast(usize, a.count) orelse break :blk null;
+                const nbytes = std.math.mul(usize, count, 4) catch break :blk null;
+                const end = std.math.add(usize, a.start, nbytes) catch break :blk null;
+                if (end > self.file.len) break :blk null;
+                break :blk .{ .buf = self.file[a.start..end], .count = count };
+            },
+            else => null,
+        };
+    }
+};
+
+pub const StringArrayIter = struct {
+    r: Reader,
+    remaining: u64,
+
+    pub fn next(self: *StringArrayIter) ?[]const u8 {
+        if (self.remaining == 0) return null;
+        self.remaining -= 1;
+        return self.r.string() catch null;
+    }
+};
+
+pub const Int32Array = struct {
+    buf: []const u8,
+    count: usize,
+
+    pub fn get(self: Int32Array, idx: usize) i32 {
+        return std.mem.readInt(i32, self.buf[idx * 4 ..][0..4], .little);
     }
 };
 

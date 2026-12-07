@@ -541,10 +541,10 @@ Every milestone ends with the Proxmox boot check (14.1) passing.
 | M0 | Zig freestanding kernel, Multiboot2 header, long mode, serial banner, hybrid ISO, boot check script | Banner on hex under SeaBIOS and OVMF |
 | M1 | Memory map, page tables including RAM above 4 GiB, frame allocator, ACPI, IDT with exception handlers and the panic procedure (6b), local APIC, one-shot timer, SMP with HLT parking and IPI wake, CPUID probe, AVX-512 state | `smp: 16 cores online` and correct RAM total on hex; parallel sum across all cores verified; idle host CPU under 2% of one core; panic tests (14.7) pass; TSC frequency calibrated and `uptime_ms` within 1% of the hex clock over 10 minutes; memory bandwidth ceiling measured and recorded |
 | M2 | GGUF parse from the module, tensor table, Q8_0 dequant and one matmul (Zig reference plus AVX2 asm), test vectors vs NumPy | Metadata printed and matmul checksum matches NumPy |
-| M3 | Forward pass, tokenizer, KV cache, greedy decode on Qwen3-0.6B Q8_0, output on serial | 64 greedy tokens match llama.cpp exactly |
-| M4 | PCI, virtio-net, ARP/IPv4/ICMP/DHCP/TCP, HTTP/1.1, SSE, the API, in two steps (section 8) | M4a: `curl` completions and streamed chat work against the VM on hex. M4b: the 14.5 test set passes |
-| M5 | Nixless firmware: reset vector, real to protected to long mode, q35 init, PCI enumeration and BAR assignment, fw_cfg (e820, ACPI table-loader, kernel and model files), Multiboot2-format handoff | Same kernel serves `/v1/chat/completions` on hex booted by `-bios nixless-fw.bin` with no GRUB, SeaBIOS or OVMF; GRUB ISO path still passes |
-| M6 | AVX-512 and VNNI kernels, threading tuning, full benchmark run | Benchmark report with exact commands |
+| M3 | Forward pass, tokenizer, KV cache, greedy decode on Qwen3-0.6B Q8_0, output on serial | **DONE (2026-12-07)**: 64/64 greedy tokens match pinned `llama.cpp` (`6606b17`) on both local tests and `hex` VM 901 (16 vCPU, `avx512-vnni`, 4-row register-blocked kernel, 40.1 tok/s decode, 0.017% 60s idle host CPU). |
+| M4 | PCI, virtio-net, ARP/IPv4/ICMP/DHCP/TCP, HTTP/1.1, SSE, the API, in two steps (section 8) | **NEXT**: M4a: `curl` completions and streamed chat work against the VM on hex (`virtio-net-pci` already enumerated behind Proxmox q35 bridges at `6:18.0` by Nixless BIOS). M4b: the 14.5 test set passes. |
+| M5 | Nixless firmware: reset vector, real to protected to long mode, q35 init, PCI enumeration and BAR assignment, fw_cfg (e820, ACPI table-loader, kernel and model files), Multiboot2-format handoff | **BIOS + KERNEL + INFERENCE DONE (2026-12-07)**: 256 KiB ROM (`nixless-fw.bin`, 11.3 KiB `.text`) boots directly from `0xFFFFFFF0` on `hex` VM 901 (no GRUB/SeaBIOS/OVMF), walks all 10 Proxmox q35 bridges (25 devices, 15 BARs, `virtio 0x1000` at `6:18.0`), DMAs 639 MB Qwen3-0.6B via `fw_cfg`, hands off directly to `_start64`, generates 64/64 identical greedy tokens at 37.6 tok/s (total reset-to-64-tokens wall time 5.32 s), 0.033% 60s idle CPU; SeaBIOS & OVMF paths still pass. Full HTTP `/v1/chat/completions` gate finishes with M4. |
+| M6 | AVX-512 and VNNI kernels, threading tuning, full benchmark run | **STARTED (AVX-512 VNNI 4-row register-blocked kernel live in M3)**; remaining: threading/NUMA/prefill tuning, forced-AVX2 flag, full 1/4/8/16-thread benchmark report vs `llama.cpp` on VM 902. |
 | M7 | More archs and quants (llama 3.x, qwen2, Q4_K, Q6_K, F16); virtio-blk model loading | Golden tests pass for each addition |
 
 ## 17. Open questions
@@ -553,9 +553,9 @@ Decided so far (2026-11-26, Fred): q35 everywhere; 64-bit firmware entry; panic 
 
 1. Big models on the GRUB path: a read-only virtio-blk disk at M7 (proposed), not HTTP fetch.
 2. OVMF on hex: a second VM in pool `nixless`, or one VM switched between firmwares? (Asked of Proxmox Expert, 2026-11-26: second VM.)
-3. Does QEMU's fw_cfg DMA load a multi-GiB model fast enough, or should big models come via virtio-blk? (Measured in M5.)
-4. Assembly syntax: GNU as through the Zig toolchain, or NASM as an external step?
-5. KV cache default precision: F16 or F32?
+3. Does QEMU's fw_cfg DMA load a multi-GiB model fast enough, or should big models come via virtio-blk? (Measured 2026-12-07 on `hex` VM 901: 639 MB Qwen3-0.6B DMA + full BIOS init completes in ~1.28 s -> ~500 MB/s; fast enough for <=4 GiB models, virtio-blk still planned at M7 for 10+ GiB models.)
+4. Assembly syntax: GNU as through the Zig toolchain, or NASM as an external step? (Resolved: GNU as `.intel_syntax noprefix` through the Zig toolchain.)
+5. KV cache default precision: F16 or F32? (Resolved for v1: F16 default with exact sequential dot reduction; 448 MiB at ctx 4096 on Qwen3-0.6B.)
 6. Where boot logs and benchmark artifacts live: repo or a nas artifacts folder?
 7. Bearer token on the API in v1?
 8. Confirm the 1.4 targets and the two-step M4 (Larry's recommendation).

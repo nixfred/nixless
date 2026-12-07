@@ -16,6 +16,7 @@ const lapic = @import("lapic.zig");
 const smp = @import("smp.zig");
 const cpuinfo = @import("cpuinfo.zig");
 const model = @import("model.zig");
+const infer = @import("infer.zig");
 
 fn timerFired() bool {
     return lapic.timer_fired != 0;
@@ -62,7 +63,7 @@ fn panicTest(kind: []const u8) void {
     }
 }
 
-export fn kmain(mb2_info: u32) callconv(.c) noreturn {
+export fn kmain(mb2_info: u64) callconv(.c) noreturn {
     clock.markEntry();
     serial.init();
     serial.write("nixless " ++ build_options.version ++ " " ++ build_options.git_hash ++ " booting\n");
@@ -71,7 +72,12 @@ export fn kmain(mb2_info: u32) callconv(.c) noreturn {
     cpuinfo.probe();
     cpuinfo.enableSimdState();
     cpuinfo.print();
-    const info = mb2.parse(mb2_info);
+    const info = mb2.parse(@intCast(mb2_info));
+    if (info.cmdline.len > 0) {
+        serial.write("boot: cmdline ");
+        serial.write(info.cmdline);
+        serial.write("\n");
+    }
     mb2.printMemory(info);
     pmm.init(info);
     vmm.registerGuard(sym.bootStackGuard());
@@ -98,6 +104,7 @@ export fn kmain(mb2_info: u32) callconv(.c) noreturn {
 
     smp.start(&a);
     smp.parallelSumTest();
+    infer.runIfLoaded(gg);
     panicTest(build_options.panic_test);
     cpu.haltForever();
 }

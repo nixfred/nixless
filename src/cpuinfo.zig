@@ -21,6 +21,7 @@ pub var xcr0: u64 = 0;
 
 extern fn simd_selftest_avx2() void;
 extern fn simd_selftest_avx512() void;
+extern fn simd_selftest_avx512vnni() void;
 
 fn xsetbv(value: u64) void {
     asm volatile (".byte 0x0f, 0x01, 0xd1" // xsetbv
@@ -66,6 +67,7 @@ pub fn enableSimdState() void {
 pub fn selfTest() void {
     if (features.avx2 and xcr0 & 0x4 != 0) simd_selftest_avx2();
     if (features.avx512f and xcr0 & 0xE0 == 0xE0) simd_selftest_avx512();
+    if (features.avx512vnni and features.avx512vl and xcr0 & 0xE0 == 0xE0) simd_selftest_avx512vnni();
 }
 
 fn flag(name: []const u8, on: bool) void {

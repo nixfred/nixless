@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Local boot check: boot zig-out/nixless.iso under QEMU q35 + KVM with SeaBIOS
-# and with OVMF, capture COM1, and assert the banner (PRD sections 0 and 14.1).
-# Usage: scripts/qemu-boot-check.sh [seabios|ovmf ...]   (default: both)
+# and with OVMF, and boot zig-out/bin/nixless.elf directly via Nixless BIOS
+# (`nixless-fw`), capture COM1, and assert the banner (PRD sections 0 and 14.1).
+# Usage: scripts/qemu-boot-check.sh [seabios|ovmf|nixless-fw ...]   (default: seabios ovmf)
 # Exit 0 only if every requested firmware printed the banner and no PANIC/FATAL.
 set -u
 cd "$(dirname "$0")/.."
 
 iso=${ISO:-zig-out/nixless.iso}
+fw_bin=${FW_BIN:-zig-out/bin/nixless-fw.bin}
+fw_kernel=${FW_KERNEL:-zig-out/bin/nixless.elf}
+fw_model=${FW_MODEL:-tests/fixtures/tiny.gguf}
 timeout_s=${BOOT_TIMEOUT:-20}
 out=${BOOT_LOG_DIR:-bootlogs}
 ovmf_code=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
@@ -20,7 +24,6 @@ default_cp=$(printf '%s\n' 'mem: usable' 'pmm: ' 'vmm: direct map ok' 'acpi: ' '
     'timer: one-shot fired' "smp: ${SMP:-1} cores online" "smp: parallel sum ok on ${SMP:-1} cores")
 checkpoints=${CHECKPOINTS-$default_cp}
 
-[ -r "$iso" ] || { echo "no ISO at $iso (run: zig build iso)"; exit 2; }
 mkdir -p "$out"
 [ $# -gt 0 ] || set -- seabios ovmf
 
@@ -29,17 +32,29 @@ for fw in "$@"; do
     tag=${LOG_TAG:-$fw}
     log="$out/$tag.log"
     : >"$log"
-    args=(-machine q35 -smp ${SMP:-1} -m ${MEM:-256} -cdrom "$iso" -boot d
+    args=(-machine q35 -smp ${SMP:-1} -m ${MEM:-256}
           -display none -no-reboot -serial "file:$log")
     # KVM when this user may use it, else TCG (slow, fine for M0).
     if [ -w /dev/kvm ]; then args+=(-enable-kvm -cpu host); else args+=(-cpu max); fi
     case $fw in
-    seabios) ;;
+    seabios)
+        [ -r "$iso" ] || { echo "no ISO at $iso (run: zig build iso)"; exit 2; }
+        args+=(-cdrom "$iso" -boot d)
+        ;;
     ovmf)
+        [ -r "$iso" ] || { echo "no ISO at $iso (run: zig build iso)"; exit 2; }
         vars=$(mktemp)
         cp "$ovmf_vars" "$vars"
-        args+=(-drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
+        args+=(-cdrom "$iso" -boot d
+               -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
                -drive "if=pflash,format=raw,file=$vars")
+        ;;
+    nixless-fw)
+        [ -r "$fw_bin" ] || { echo "no firmware at $fw_bin (run: zig build firmware)"; exit 2; }
+        [ -r "$fw_kernel" ] || { echo "no kernel at $fw_kernel (run: zig build firmware)"; exit 2; }
+        args+=(-bios "$fw_bin" -device virtio-net-pci,disable-legacy=on
+               -fw_cfg "name=opt/nixless/kernel,file=$fw_kernel")
+        [ "$fw_model" = "none" ] || args+=(-fw_cfg "name=opt/nixless/model,file=$fw_model")
         ;;
     *) echo "unknown firmware: $fw"; exit 2 ;;
     esac

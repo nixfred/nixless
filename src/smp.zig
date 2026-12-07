@@ -1,12 +1,15 @@
 //! Application CPUs: start them, park them in HLT, wake them with an IPI.
 //! PRD 0b: an idle core executes HLT with interrupts enabled; there is no
-//! polling loop and no periodic tick. Work is published by the BSP, which
-//! then sends the wake IPI (vector 0x41); an AP that finishes sends one back.
+//! unbounded polling loop and no periodic tick. During active work bursts
+//! (layer-by-layer matvecs), APs spin with PAUSE for a few microseconds before
+//! dropping into `sti; hlt` under a seq_cst Dekker asleep bitmask, so barriers
+//! stay fast in flight and idle host CPU drops to ~0% immediately afterward.
 const std = @import("std");
 const acpi = @import("acpi.zig");
 const clock = @import("clock.zig");
 const cpuinfo = @import("cpuinfo.zig");
 const cpu = @import("cpu.zig");
+const abi = @import("engine_abi.zig");
 const gdt = @import("gdt.zig");
 const idt = @import("idt.zig");
 const lapic = @import("lapic.zig");
@@ -15,9 +18,12 @@ const serial = @import("serial.zig");
 const sym = @import("sym.zig");
 const vmm = @import("vmm.zig");
 
-const STACK_SIZE = 16 * 1024;
+const STACK_SIZE = 32 * 1024;
 // Per-AP block: [guard][stack][guard][IST stack], 4 KiB pages.
 const BLOCK_FRAMES = 1 + STACK_SIZE / 4096 + 1 + STACK_SIZE / 4096;
+const ASLEEP_WORDS = (acpi.MAX_CPUS + 63) / 64;
+const AP_PAUSE_SPINS: u32 = 4096;
+const BSP_PAUSE_SPINS: u32 = 4096;
 
 var apic_ids: [acpi.MAX_CPUS]u8 = undefined;
 var cpu_count: usize = 1; // including the BSP
@@ -26,10 +32,14 @@ var bsp_id: u32 = 0;
 var online = std.atomic.Value(usize).init(1);
 var boot_index = std.atomic.Value(usize).init(0);
 
-// One word per CPU: the work generation it has already handled.
+// Work dispatch state (BSP publishes before bumping generation).
 var seen: [acpi.MAX_CPUS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** acpi.MAX_CPUS;
 var generation = std.atomic.Value(u32).init(0);
 var done = std.atomic.Value(usize).init(0);
+var asleep: [ASLEEP_WORDS]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** ASLEEP_WORDS;
+var cur_work: ?abi.WorkFn = null;
+var cur_ctx: usize = 0;
+
 var results: [acpi.MAX_CPUS]u64 = [_]u64{0} ** acpi.MAX_CPUS;
 const SLICE: u64 = 1 << 20;
 
@@ -41,9 +51,19 @@ fn sliceSum(index: usize) u64 {
     return s;
 }
 
-fn runWork(index: usize) void {
+fn parallelSumWorker(idx: usize, _: usize, _: usize) callconv(.c) void {
     cpuinfo.selfTest();
-    results[index] = sliceSum(index);
+    results[idx] = sliceSum(idx);
+}
+
+fn setAsleep(index: usize) void {
+    const bit = @as(u64, 1) << @as(u6, @intCast(index & 63));
+    _ = asleep[index >> 6].fetchOr(bit, .seq_cst);
+}
+
+fn clearAsleep(index: usize) void {
+    const bit = @as(u64, 1) << @as(u6, @intCast(index & 63));
+    _ = asleep[index >> 6].fetchAnd(~bit, .acq_rel);
 }
 
 /// Entered on each AP by the trampoline, on that AP's own stack.
@@ -57,18 +77,38 @@ export fn ap_entry() callconv(.c) noreturn {
     cpuinfo.enableSimdState();
     _ = online.fetchAdd(1, .acq_rel);
 
-    // Park: HLT with interrupts enabled, wake on the IPI, look for work.
+    // Wait loop: short bounded PAUSE spin for back-to-back layers, then HLT.
     while (true) {
-        cpu.disableInterrupts();
-        const gen = generation.load(.acquire);
-        if (seen[index].load(.monotonic) != gen) {
+        const my_gen = seen[index].load(.monotonic);
+        var gen = generation.load(.acquire);
+        if (gen == my_gen) {
+            var spins: u32 = 0;
+            while (spins < AP_PAUSE_SPINS) : (spins += 1) {
+                gen = generation.load(.acquire);
+                if (gen != my_gen) break;
+                cpu.pause();
+            }
+        }
+        if (gen != my_gen) {
             seen[index].store(gen, .monotonic);
-            runWork(index);
-            _ = done.fetchAdd(1, .acq_rel);
-            lapic.sendIpi(bsp_id, lapic.icrFixed(lapic.VEC_WAKE));
+            if (cur_work) |f| f(index, cpu_count, cur_ctx);
+            const finished = done.fetchAdd(1, .acq_rel) + 1;
+            if (finished == cpu_count - 1) {
+                lapic.sendIpi(bsp_id, lapic.icrFixed(lapic.VEC_WAKE));
+            }
             continue;
         }
-        asm volatile ("sti; hlt" ::: .{ .memory = true });
+        // Dekker seq_cst fence against BSP: publish asleep bit BEFORE re-checking generation.
+        // `sti; hlt` executes atomically under the x86 STI interrupt-shadow rule; if we skip
+        // HLT because work arrived in the window, re-enable interrupts explicitly.
+        cpu.disableInterrupts();
+        setAsleep(index);
+        if (generation.load(.seq_cst) == my_gen) {
+            asm volatile ("sti; hlt" ::: .{ .memory = true });
+        } else {
+            cpu.enableInterrupts();
+        }
+        clearAsleep(index);
     }
 }
 
@@ -77,6 +117,51 @@ var ist_top: [acpi.MAX_CPUS]u64 = undefined;
 
 fn allBack() bool {
     return done.load(.acquire) >= cpu_count - 1;
+}
+
+pub fn coreCount() usize {
+    return cpu_count;
+}
+
+fn readRflags() u64 {
+    return asm volatile ("pushfq; popq %[f]"
+        : [f] "=r" (-> u64),
+    );
+}
+
+/// Dispatch `func(worker_idx, cpu_count, ctx)` across all online cores (BSP + APs).
+/// Returns once every core has completed its slice.
+pub fn runParallel(func: abi.WorkFn, ctx: usize) callconv(.c) void {
+    if (cpu_count <= 1) {
+        func(0, 1, ctx);
+        return;
+    }
+    const saved_if = (readRflags() & 0x200) != 0;
+    cur_work = func;
+    cur_ctx = ctx;
+    done.store(0, .release);
+    // Dekker seq_cst fence against APs: bump generation BEFORE reading asleep mask.
+    _ = generation.fetchAdd(1, .seq_cst);
+    for (0..ASLEEP_WORDS) |w| {
+        const m = asleep[w].load(.seq_cst);
+        if (m == 0) continue;
+        var bit_idx: usize = 0;
+        while (bit_idx < 64) : (bit_idx += 1) {
+            const idx = w * 64 + bit_idx;
+            if (idx == 0 or idx >= cpu_count) continue;
+            if (m & (@as(u64, 1) << @as(u6, @intCast(bit_idx))) != 0) {
+                lapic.sendIpi(apic_ids[idx], lapic.icrFixed(lapic.VEC_WAKE));
+            }
+        }
+    }
+    func(0, cpu_count, ctx);
+
+    var spins: u32 = 0;
+    while (!allBack() and spins < BSP_PAUSE_SPINS) : (spins += 1) cpu.pause();
+    if (!allBack()) {
+        cpu.sleepUntil(allBack);
+    }
+    if (saved_if) cpu.enableInterrupts() else cpu.disableInterrupts();
 }
 
 /// Bring up every CPU the MADT lists. Prints the result.
@@ -133,14 +218,8 @@ pub fn start(info: *const acpi.Info) void {
 
 /// Every core, the BSP included, sums its own slice; the BSP checks all of them.
 pub fn parallelSumTest() void {
-    done.store(0, .release);
     results[0] = 0;
-    const gen = generation.fetchAdd(1, .acq_rel) + 1;
-    _ = gen;
-    for (1..cpu_count) |i| lapic.sendIpi(apic_ids[i], lapic.icrFixed(lapic.VEC_WAKE));
-    runWork(0);
-    cpu.enableInterrupts();
-    cpu.sleepUntil(allBack);
+    runParallel(parallelSumWorker, 0);
 
     var ok = true;
     var total: u64 = 0;
