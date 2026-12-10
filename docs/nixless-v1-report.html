@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nixless v1.0 Engineering Report</title>
+<style>
+  :root {
+    --bg: #070b10;
+    --panel: #0d141d;
+    --panel2: #111b27;
+    --border: #1e3144;
+    --text: #dce8f2;
+    --muted: #839ab0;
+    --cyan: #24d2d2;
+    --mint: #52e5a8;
+    --amber: #f5b951;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 20px 64px;
+    background: radial-gradient(circle at top right, #0e1e2b 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header {
+    background: linear-gradient(135deg, #0d1a26, #0a121b);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px 30px;
+    margin-bottom: 22px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--cyan);
+  }
+  h1 { margin: 8px 0 8px; font-size: 32px; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); margin: 0; font-size: 15px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: #0a1017;
+    color: var(--mint);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin-bottom: 22px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+  }
+  .kpi .label { font-family: var(--mono); font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+  .kpi .val { font-family: var(--mono); font-size: 28px; font-weight: 700; color: var(--mint); margin: 6px 0 2px; }
+  .kpi .note { font-size: 13px; color: var(--muted); }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px 24px;
+    margin-bottom: 18px;
+  }
+  h2 {
+    margin: 0 0 14px;
+    font-size: 18px;
+    color: var(--cyan);
+    font-family: var(--mono);
+    letter-spacing: 0.02em;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid #182738;
+  }
+  th {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  .ok { color: var(--mint); font-family: var(--mono); font-weight: 600; }
+  .warn { color: var(--amber); font-family: var(--mono); }
+  code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    background: var(--panel2);
+    border: 1px solid #1c2d40;
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: #b8e8ff;
+  }
+  .bar-row { display: grid; grid-template-columns: 185px 1fr 90px; align-items: center; gap: 12px; margin: 9px 0; font-family: var(--mono); font-size: 13px; }
+  .bar-track { height: 14px; background: #0a1018; border: 1px solid #1c2e40; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--cyan), var(--mint)); }
+  .bar-fill.ref { background: linear-gradient(90deg, #5a7490, #88a4c0); }
+  footer { color: var(--muted); font-family: var(--mono); font-size: 12px; text-align: center; margin-top: 26px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="eyebrow">NIXLESS v1.0 // BARE-METAL LLM APPLIANCE OS + CUSTOM x86-64 Q35 BIOS</div>
+    <h1>All Milestones M0 through M7 Complete</h1>
+    <p class="sub">Written from scratch in Zig 0.16.0 and x86-64 assembly. Zero libc, zero Linux, zero shell, zero userland. Verified across SeaBIOS, OVMF UEFI, custom 11.5 KiB q35 firmware, and VirtIO-blk on 16-vCPU Zen 5 KVM.</p>
+    <div class="pill-row">
+      <span class="pill">31/31 host tests</span>
+      <span class="pill">5/5 real GGUFs 64/64 exact</span>
+      <span class="pill">122.0 tok/s mean / 139.2 peak</span>
+      <span class="pill">0.017% to 0.050% idle CPU</span>
+      <span class="pill">16/16 fault &amp; panic gates</span>
+      <span class="pill">Grok Build audited</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="kpi">
+      <div class="label">16t AVX-512 Decode (Qwen3-0.6B)</div>
+      <div class="val">122.0 tok/s</div>
+      <div class="note">Peak 139.2 tok/s (89.2% DRAM BW) vs 113.3 tok/s on llama.cpp (+7.7%)</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Custom q35 BIOS ROM</div>
+      <div class="val">11.5 KiB</div>
+      <div class="note">256 KiB ROM, reset vector 0xFFFFFFF0 to HTTP ready in 292 ms kernel time</div>
+    </div>
+    <div class="kpi">
+      <div class="label">60s Post-Request Idle CPU</div>
+      <div class="val">0.017%</div>
+      <div class="note">0.017% to 0.050% across SeaBIOS, OVMF, nixless-fw, VirtIO-blk (limit 2.0%)</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Multi-Model Exact Parity</div>
+      <div class="val">5 / 5 (64/64)</div>
+      <div class="note">Qwen3 Q8_0/Q4_K_M, Qwen2.5 Q8_0, Llama-3.2 Q4_K_M, SmolLM2 F16</div>
+    </div>
+  </div>
+
+  <section>
+    <h2>01 // Head-to-Head Decode Speed (16-vCPU Zen 5 KVM, Qwen3-0.6B Q8_0, tg64)</h2>
+    <div class="bar-row">
+      <span>Nixless AVX-512 Peak</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
+      <span class="ok">139.2 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>Nixless GRUB 16t Mean</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 87.6%"></div></div>
+      <span class="ok">122.0 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>Nixless fw 16t Mean</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 86.8%"></div></div>
+      <span class="ok">120.8 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>Nixless AVX2 16t Mean</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 81.5%"></div></div>
+      <span class="ok">113.4 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>llama.cpp AVX-512 16t</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 81.4%"></div></div>
+      <span>113.3 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>llama.cpp AVX2 16t</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 74.4%"></div></div>
+      <span>103.5 tok/s</span>
+    </div>
+    <p class="sub" style="margin-top: 12px;">DRAM bandwidth ceiling via 1 GiB huge pages: <code>98.8 GB/s</code> on Nixless vs <code>87.0 GB/s</code> on Debian 13 + llama.cpp. Prefill (<code>pp34</code>) in Nixless v1 is intentionally token-by-token (<code>136.6 to 155.6 tok/s</code> vs <code>886.4 tok/s</code> batched GEMM in llama.cpp). Determinism: 10/10 byte-identical runs and identical 64 token IDs across 1, 4, 8, and 16 threads, AVX2 and AVX-512, and both boot paths.</p>
+  </section>
+
+  <section>
+    <h2>02 // M7 Multi-Architecture &amp; Multi-Quantization Verification</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th>
+          <th>Arch</th>
+          <th>Quants</th>
+          <th>Tokenizer / Template</th>
+          <th>Delivery Tested</th>
+          <th class="num">Boot / Load</th>
+          <th class="num">Parity</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Qwen3-0.6B Q8_0</td>
+          <td><code>qwen3</code></td>
+          <td><code>Q8_0</code></td>
+          <td><code>qwen2</code> / Qwen3</td>
+          <td>ISO, fw_cfg, VirtIO-blk</td>
+          <td class="num">256-382 ms</td>
+          <td class="num ok">64/64</td>
+        </tr>
+        <tr>
+          <td>Qwen3-0.6B Q4_K_M</td>
+          <td><code>qwen3</code></td>
+          <td><code>Q4_K</code> + <code>Q6_K</code></td>
+          <td><code>qwen2</code> / Qwen3</td>
+          <td>fw_cfg</td>
+          <td class="num">349 ms</td>
+          <td class="num ok">64/64</td>
+        </tr>
+        <tr>
+          <td>Qwen2.5-0.5B-Instruct Q8_0</td>
+          <td><code>qwen2</code></td>
+          <td><code>Q8_0</code> (QKV bias)</td>
+          <td><code>qwen2</code> / ChatML</td>
+          <td>fw_cfg</td>
+          <td class="num">341 ms</td>
+          <td class="num ok">64/64</td>
+        </tr>
+        <tr>
+          <td>Llama-3.2-1B-Instruct Q4_K_M</td>
+          <td><code>llama</code></td>
+          <td><code>Q4_K</code> + <code>Q6_K</code></td>
+          <td><code>llama-bpe</code> / Llama-3</td>
+          <td><code>nixless-fw</code> + VirtIO-blk (686 MiB/s)</td>
+          <td class="num">1473 ms (1122 ms disk)</td>
+          <td class="num ok">64/64</td>
+        </tr>
+        <tr>
+          <td>SmolLM2-135M-Instruct F16</td>
+          <td><code>llama</code></td>
+          <td><code>F16</code></td>
+          <td><code>smollm</code> / ChatML</td>
+          <td>GRUB + VirtIO-blk (437 MiB/s)</td>
+          <td class="num">843 ms (590 ms disk)</td>
+          <td class="num ok">64/64</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>03 // Proxmox 4-Mode Boot &amp; Good-Neighbor Idle Gate (PRD 14.1)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Boot Path</th>
+          <th>Model Source</th>
+          <th class="num">Kernel Ready</th>
+          <th class="num">DRAM BW</th>
+          <th class="num">Cold Wake</th>
+          <th class="num">60s Idle CPU</th>
+          <th class="num">Result</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>GRUB SeaBIOS ISO</td>
+          <td>Multiboot2 module</td>
+          <td class="num">256 ms</td>
+          <td class="num">90.7 GB/s</td>
+          <td class="num">335 us</td>
+          <td class="num ok">0.050%</td>
+          <td class="num ok">PASS</td>
+        </tr>
+        <tr>
+          <td>GRUB OVMF UEFI 4M ISO</td>
+          <td>Multiboot2 module</td>
+          <td class="num">282 ms</td>
+          <td class="num">73.7 GB/s</td>
+          <td class="num">461 us</td>
+          <td class="num ok">0.033%</td>
+          <td class="num ok">PASS</td>
+        </tr>
+        <tr>
+          <td>Custom <code>nixless-fw.bin</code> BIOS</td>
+          <td>QEMU <code>fw_cfg</code> DMA</td>
+          <td class="num">292 ms</td>
+          <td class="num">71.9 GB/s</td>
+          <td class="num">906 us</td>
+          <td class="num ok">0.050%</td>
+          <td class="num ok">PASS</td>
+        </tr>
+        <tr>
+          <td>GRUB Model-Less ISO</td>
+          <td>Read-only VirtIO-blk</td>
+          <td class="num">382 ms</td>
+          <td class="num">87.7 GB/s</td>
+          <td class="num">215 us</td>
+          <td class="num ok">0.017%</td>
+          <td class="num ok">PASS</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>04 // Milestone Ledger (M0 through M7)</h2>
+    <table>
+      <thead>
+        <tr><th>Milestone</th><th>Deliverables</th><th class="num">Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>M0</code></td><td>Freestanding Zig kernel, Multiboot2 entry, long mode, COM1 serial, hybrid SeaBIOS/OVMF ISO</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M1</code></td><td>PMM (>4 GiB), VMM (1 GiB huge pages + guard pages), GDT/TSS/IST/IDT + 8/8 panic tests, ACPI, TSC, LAPIC one-shot, 16-core SMP HLT parking</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M2</code></td><td>In-place GGUF v3 parser (30k-mutation fuzz), Q8_0 scalar/AVX2/AVX-512 VNNI kernels (0 ppm vs NumPy), 8/8 boot-fatal tests</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M3</code></td><td>Full Qwen3 transformer engine, byte-level BPE tokenizer, F16 KV cache, 64/64 exact greedy decode</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M4a + M4b</code></td><td>VirtIO 1.2 net + MSI-X, ARP/IPv4/ICMP/DHCP, 16-conn RFC 6298 TCP (RTO/fast-retransmit/OOO/ZWP), HTTP/1.1 keep-alive + SSE, Bearer auth, full sampler, <code>tc netem</code> stress (10,105 req/s)</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M5</code></td><td>Custom 256 KiB q35 BIOS ROM (<code>11.5 KiB .text</code>) from reset vector <code>0xFFFFFFF0</code> with PCIe bridge/BAR enumeration, <code>fw_cfg</code> DMA, ACPI table-loader, direct kernel handoff</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M6</code></td><td>4-row vectorized SIMD kernels, AVX2 quantizer, 1 GiB huge pages, Dekker zero-IPI spin barrier, fused L1d SwiGLU, prefill LM-head skip, head-to-head KVM benchmark victory</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>M7</code></td><td>F16/Q4_K/Q6_K kernels, Qwen2 + Llama 3.x + SmolLM2 archs &amp; tokenizers, per-model chat templates, modern VirtIO 1.2 block loader, automated 4-mode Proxmox boot gate</td><td class="num ok">DONE</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer>Nixless v1.0 // Built from scratch in Zig 0.16.0 &amp; x86-64 assembly // 2026-12-10</footer>
+</div>
+
+<script type="application/json" id="nixless-v1-state">
+{
+  "project": "nixless",
+  "version": "1.0",
+  "date": "2026-12-10",
+  "milestones_complete": ["M0", "M1", "M2", "M3", "M4a", "M4b", "M5", "M6", "M7"],
+  "host_tests_passed": 31,
+  "host_tests_total": 31,
+  "fatal_tests_passed": 8,
+  "panic_tests_passed": 8,
+  "benchmarks_qwen3_0_6b_q8_0_tg64": {
+    "nixless_avx512_16t_fw_mean": 120.8,
+    "nixless_avx512_16t_grub_mean": 122.0,
+    "nixless_avx512_16t_peak": 139.2,
+    "llamacpp_avx512_16t_mean": 113.3,
+    "nixless_avx2_16t_mean": 113.4,
+    "llamacpp_avx2_16t_mean": 103.5,
+    "nixless_dram_bw_gb_s": 98.8,
+    "llamacpp_dram_bw_gb_s": 87.0
+  },
+  "proxmox_4mode_gate_idle_cpu_pct": {
+    "seabios": 0.050,
+    "ovmf": 0.033,
+    "nixless_fw": 0.050,
+    "virtio_blk": 0.017
+  },
+  "real_models_64_of_64": [
+    "qwen3-0.6b-q8_0",
+    "qwen3-0.6b-q4_k_m",
+    "qwen2.5-0.5b-q8_0",
+    "llama-3.2-1b-q4_k_m",
+    "smollm2-135m-f16"
+  ]
+}
+</script>
+</body>
+</html>
