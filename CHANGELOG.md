@@ -2,6 +2,22 @@
 
 All notable milestones for Nixless are documented here.
 
+## [1.1.0] - 2026-12-10
+
+Performance release: 4-row vectorized `Q4_K`/`Q6_K` SIMD kernels, register-blocked batched prefill GEMM engine, and boot-time arena pre-faulting.
+
+### Added
+- **4-Row Vectorized `Q4_K` & `Q6_K` Kernels (`src/simd.S`)**: Replaced 1-row `Q4_K` and `Q6_K` loops with 4-row register-blocked AVX-512 VNNI and AVX2 matvec kernels (`q4k_matvec_rows_avx512vnni`, `q4k_matvec_rows_avx2`, `q6k_matvec_rows_avx512vnni`, `q6k_matvec_rows_avx2`), zero stack spills on AVX-512 VNNI, 4x activation reuse, single-instruction `vpermd` scale broadcasts, 8-lane batch `vcvtph2ps`, and unified FMA block accumulation (0-ULP identical across AVX2 and AVX-512 VNNI).
+  - `Qwen3-0.6B Q4_K_M` 16t decode: `61.7` -> **`145.4 tok/s` mean (`150.9` peak, 2.36x to 2.45x faster, 91.2% to 94.7% of `llama.cpp`)**.
+  - `Llama-3.2-1B Q4_K_M` 16t decode: `26.7` -> **`81.2 tok/s` mean (`85.2` peak, 3.04x to 3.19x faster, 83.9% to 88.0% of `llama.cpp`)**.
+- **Batched Prefill GEMM Engine (`src/simd.S`, `src/engine.zig`, `src/infer.zig`)**:
+  - Added register-blocked `q8_gemm_rows_avx512vnni` (4x8, 0-ULP bit-identical to sequential scalar), `q8_gemm_rows_avx2` (4x4, 0-ULP bit-identical), and `q4k_gemm_rows_avx512vnni` (1x8, zero-copy GGUF), plus L1d-tiled multi-token dispatch for `F16`/`Q6_K`.
+  - Added `State.prefillBatch` and C ABI `nixless_engine_prefill_batch` (`PREFILL_MAX_BATCH = 64`), streaming every layer's weight matrices from DRAM once per 64-token chunk across parallel RMSNorm/quantize, fused QKV GEMM, RoPE+KV store, causal GQA attention, and fused Gate+Up+SwiGLU GEMM workers while preserving KV prefix reuse and mid-prefill disconnect polling.
+  - `Qwen3-0.6B Q8_0` 16t `pp34` prefill: `136.6 to 155.6` -> **`990.5 tok/s` mean (`1,006.5` peak, 6.4x to 7.25x faster)**, **beating pinned `llama.cpp` (`981.2 tok/s`)** at both 1t (`138.7` vs `132.9`) and 16t.
+  - `Qwen3-0.6B Q4_K_M` 16t `pp34` prefill: **`933.2 tok/s` mean (`978.8` peak)**; `Llama-3.2-1B Q4_K_M` 16t `pp34`: **`520.0 tok/s` mean (`574.1` peak)**.
+- **Boot-Time Arena Pre-Faulting (`src/infer.zig`)**: Added `prefaultArena()` over scratch and KV buffers at boot, eliminating `400 to 1,300 ms` KVM NPT/THP demand-fault stalls on the first inference request (`run 1` Q8_0 prefill improved 38.5x from `24.9` to `959.3 tok/s`).
+- **Verification & Benchmark Report (`src/engine_test.zig`, `bench/results/2026-12-10-v1.1.md`)**: Expanded host test suite to **33/33 tests** (0-ULP Q8_0 and Q4_K GEMM parity across odd/even blocks, rows, batch sizes, and non-tight strides; multi-chunk >64 and KV prefix reuse `prefillBatch` bit-identity; 5/5 real HuggingFace GGUFs 64/64 exact via `prefillBatch`), Grok Build audited, `0.017%` 60s idle CPU verified on `hex`.
+
 ## [1.0.0] - 2026-12-10
 
 Complete v1.0 bare-metal LLM inference operating system and custom x86-64 QEMU `q35` BIOS (Milestones M0 through M7).

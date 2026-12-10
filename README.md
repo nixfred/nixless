@@ -5,7 +5,7 @@
 <p align="center">
   <img alt="visibility: public" src="https://img.shields.io/badge/visibility-public-0c9793?style=flat-square&labelColor=070707">
   <img alt="license: TBD" src="https://img.shields.io/badge/license-TBD-52ca9a?style=flat-square&labelColor=070707">
-  <img alt="status: v1 complete" src="https://img.shields.io/badge/status-v1%20complete-89e0b7?style=flat-square&labelColor=070707">
+  <img alt="status: v1.1.0" src="https://img.shields.io/badge/status-v1.1.0-89e0b7?style=flat-square&labelColor=070707">
 </p>
 
 ## What Nixless is
@@ -17,10 +17,11 @@ Power on a VM, run our 11.5 KiB firmware (or GRUB under SeaBIOS / OVMF), boot di
 ## v1 Architecture (M0 through M7 Complete)
 
 - **Custom x86-64 `q35` BIOS (`fw/`)**: 256 KiB flat ROM (`11.5 KiB` `.text`) starting at reset vector `0xFFFFFFF0`. Transitions real -> protected -> long mode, opens q35 ECAM (`0xB0000000`), PAM, and SMRAM, enumerates PCIe bridges and assigns 32/64-bit BARs, parses QEMU `fw_cfg` DMA (e820 memory map, ACPI table-loader, kernel ELF, optional model GGUF and cmdline), builds a Multiboot2-compatible handoff, and jumps directly to `kmain` with no SeaBIOS, OVMF, or GRUB.
-- **Freestanding Kernel (`src/`)**: Soft-float, SSE-free core (`~765 KiB` ELF total) with GDT/TSS/IST stacks, full 32-vector IDT + frame-pointer panic backtraces, bitmap PMM (>4 GiB support), 1 GiB huge-page direct map with on-demand 2 MiB splitting and unmapped guard/null pages, ACPI MADT/FADT/MCFG, PM-timer calibrated TSC + LAPIC one-shot/TSC-deadline timer, INIT-SIPI-SIPI SMP with Dekker zero-IPI 2 ms bounded PAUSE barriers and `sti; hlt` worker parking.
+- **Freestanding Kernel (`src/`)**: Soft-float, SSE-free core (`~795 KiB` ELF total) with GDT/TSS/IST stacks, full 32-vector IDT + frame-pointer panic backtraces, bitmap PMM (>4 GiB support), 1 GiB huge-page direct map with on-demand 2 MiB splitting and unmapped guard/null pages, ACPI MADT/FADT/MCFG, PM-timer calibrated TSC + LAPIC one-shot/TSC-deadline timer, INIT-SIPI-SIPI SMP with Dekker zero-IPI 2 ms bounded PAUSE barriers and `sti; hlt` worker parking, and boot-time scratch/KV arena pre-faulting.
 - **SIMD Inference Engine (`src/engine.zig`, `src/simd.S`)**: Separate hard-float AVX2/FMA/F16C + AVX-512 VNNI object linked behind an integer/pointer C ABI (`src/engine_abi.zig`).
   - **Architectures**: `qwen3` (QK-norm, NeoX RoPE), `qwen2` (QKV biases, NeoX RoPE), `llama` (Llama 3.x / SmolLM2, interleaved RoPE, optional `rope_freqs.weight`).
-  - **Quantizations**: `F16`, `Q8_0` (4-row vectorized AVX-512 VNNI & AVX2, 0-ULP sequential block order), `Q4_K`, and `Q6_K`, plus `F32` norms/biases and `F16` KV cache with prefix reuse.
+  - **Quantizations & Kernels**: 4-row vectorized AVX-512 VNNI & AVX2 decode kernels for `Q8_0` (0-ULP sequential block order), `Q4_K`, and `Q6_K`, plus `F16` matvec, `F32` norms/biases, and `F16` KV cache with prefix reuse.
+  - **Batched Prefill GEMM (`v1.1`)**: Register-blocked `q8_gemm_rows_avx512vnni` (4x8, 0-ULP bit-identical), `q8_gemm_rows_avx2` (4x4, 0-ULP), and `q4k_gemm_rows_avx512vnni` (1x8, zero-copy GGUF) with 64-token chunked parallel prefill (`prefillBatch`).
   - **Tokenizers**: In-place GGUF byte-level BPE supporting `qwen2`/`qwen3`, `llama-bpe`/`llama3`, `smollm`, and `gpt-2`.
 - **Model Delivery**: Multiboot2 module on hybrid ISO (`-Dmodel=...`), QEMU `fw_cfg` DMA (`opt/nixless/model`), or read-only modern VirtIO 1.2 block disk (`src/virtio_blk.zig`, `0x1042`/`0x1001`, supporting >4 GiB RAM).
 - **Network & OpenAI API (`src/virtio_net.zig`, `src/net.zig`, `src/http.zig`, `src/server.zig`)**: Modern VirtIO 1.2 net driver with MSI-X wake, ARP/IPv4/ICMP/DHCP, 16 concurrent TCP connections with RFC 6298 RTT/RTO + Karn's algorithm + 3-dup-ACK fast retransmit + 4-slot OOO reassembly + zero-window probing, HTTP/1.1 keep-alive, FIFO inference queueing with immediate `/health` and `/metrics` during active generation, mid-stream disconnect abort, optional static Bearer auth (`token=`), `temperature`/`top_k`/`top_p`/`min_p`/`repetition_penalty`/`logprobs_top`, and SSE streaming on `/v1/completions` and `/v1/chat/completions` (Qwen3, ChatML, and Llama-3 templates).
@@ -39,18 +40,20 @@ Every supported architecture, quantization format, and tokenizer is verified 64-
 
 ## Measured Performance (KVM Head-to-Head vs `llama.cpp`)
 
-Head-to-head on identical 16-vCPU `q35` `cpu=host` KVM VMs (AMD Ryzen AI MAX+ 395, Zen 5 AVX-512 VNNI), Qwen3-0.6B Q8_0, `pp34` / `tg64`, 3 runs each (full methodology and raw logs in [bench/results/2026-12-10.md](bench/results/2026-12-10.md)):
+Head-to-head on identical 16-vCPU `q35` `cpu=host` KVM VMs (AMD Ryzen AI MAX+ 395, Zen 5 AVX-512 VNNI), `pp34` / `tg64`, 3 runs each (full methodology and scaling tables in [bench/results/2026-12-10-v1.1.md](bench/results/2026-12-10-v1.1.md) and [bench/results/2026-12-10.md](bench/results/2026-12-10.md)):
 
-| Threads | Nixless AVX-512 (`nixless-fw`) | Nixless AVX-512 (`GRUB`) | `llama.cpp` AVX-512 (`6606b17`) | Delta |
-| --- | --- | --- | --- | --- |
-| 16 | **120.8 tok/s** (peak 128.1) | **122.0 tok/s** (peak **139.2**, 89.2% DRAM BW) | 113.3 tok/s | **+6.6% to +7.7% faster** |
-| 8 | **111.5 tok/s** | - | 106.1 tok/s | **+5.1% faster** |
-| 4 | **75.4 tok/s** | - | 68.0 tok/s | **+10.9% faster** |
-| 1 | 34.6 tok/s | - | 39.3 tok/s | -11.9% (strict 0-ULP non-FMA block order) |
+| Model & Metric (16t AVX-512 VNNI) | Nixless v1.0 | **Nixless v1.1.0** (mean / peak) | `llama.cpp` (`6606b17`) | Delta |
+| --- | :---: | :---: | :---: | :---: |
+| **Qwen3-0.6B Q8_0 `pp34` prefill** | 136.6 to 155.6 tok/s | **990.5 tok/s** (peak **1,006.5**) | 981.2 tok/s | **+0.9% faster** (**6.4x to 7.25x** vs v1.0) |
+| **Qwen3-0.6B Q8_0 `tg64` decode** | 120.8 to 122.0 (peak **139.2**) | **120.2 tok/s** (peak 121.6) | 113.3 to 128.9 tok/s | 93.3% to +7.7% (89.2% DRAM BW peak) |
+| **Qwen3-0.6B Q4_K_M `tg64` decode** | 61.7 tok/s | **145.4 tok/s** (peak **150.9**) | 159.4 tok/s | **2.36x faster** vs v1.0 (**91.2% to 94.7%** of `llama.cpp`) |
+| **Qwen3-0.6B Q4_K_M `pp34` prefill** | ~75 tok/s | **933.2 tok/s** (peak **978.8**) | 1,553.9 tok/s | **~12x faster** vs v1.0 (zero-copy GGUF) |
+| **Llama-3.2-1B Q4_K_M `tg64` decode** | 26.7 tok/s | **81.2 tok/s** (peak **85.2**) | 96.8 tok/s | **3.04x faster** vs v1.0 (**83.9% to 88.0%** of `llama.cpp`) |
+| **Llama-3.2-1B Q4_K_M `pp34` prefill** | ~35 tok/s | **520.0 tok/s** (peak **574.1**) | 914.2 tok/s | **~15x faster** vs v1.0 (zero-copy GGUF) |
 
-- **Forced AVX2 at 16t**: Nixless **113.4 tok/s** vs `llama.cpp` 103.5 tok/s (**+9.6% faster**).
-- **Prefill (`pp34`, 16t)**: Nixless `136.6 to 155.6 tok/s` (token-by-token v1) vs `llama.cpp` `886.4 tok/s` (batched GEMM).
-- **Proxmox 4-Mode Boot & Idle CPU Gate (60s post-request idle)**: SeaBIOS **0.050%**, OVMF UEFI **0.033%**, `nixless-fw` **0.050%**, VirtIO-blk **0.017%** (all far below the 2% ceiling).
+- **Single-thread Q8_0 `pp34` prefill**: Nixless v1.1 **138.7 tok/s** vs `llama.cpp` 132.9 tok/s (**+4.4% faster**).
+- **Cold-start TTFT**: Boot-time `prefaultArena()` eliminates KVM NPT/THP demand-fault stalls on the first request (`run 1` Q8_0 prefill jumped **38.5x**, from `24.9` to `959.3 tok/s`).
+- **Proxmox 4-Mode Boot & Idle CPU Gate (60s post-request idle)**: SeaBIOS **0.050%**, OVMF UEFI **0.033%**, `nixless-fw` **0.017% to 0.050%**, VirtIO-blk **0.017%** (all far below the 2% ceiling).
 - **HTTP/1.1 Load (`M4b` stress suite)**: `10,105 req/s` keep-alive `/health`, `7,847 req/s` fresh-conn `/health`, 16 concurrent sockets, clean recovery under `tc netem` (5% packet loss, 20 ms delay, 25% reorder), zero panics.
 
 ## Build, Test, and Run
@@ -58,7 +61,7 @@ Head-to-head on identical 16-vCPU `q35` `cpu=host` KVM VMs (AMD Ryzen AI MAX+ 39
 Requirements: Zig `0.16.0`, QEMU (`qemu-system-x86_64`), `grub-mkrescue`, `xorriso`, `mtools`, and OVMF firmware packages for UEFI boot checks.
 
 ```bash
-# Host unit tests (31 tests; real-model 64/64 tests run automatically if GGUFs exist in models/)
+# Host unit tests (33 tests; real-model 64/64 tests run automatically if GGUFs exist in models/)
 zig build test --summary all
 
 # Build custom 256 KiB BIOS ROM + freestanding kernel
@@ -102,8 +105,9 @@ QEMU raw block devices expose `floor(file_size / 512)` 512-byte sectors. Because
 ## Documentation
 
 - [DESIGN.md](DESIGN.md): full PRD, architecture, and M0-M7 milestone record.
-- [bench/results/2026-12-10.md](bench/results/2026-12-10.md): M6 head-to-head benchmark report.
-- [docs/nixless-v1-report.html](docs/nixless-v1-report.html): standalone dark-theme v1 engineering report.
+- [bench/results/2026-12-10-v1.1.md](bench/results/2026-12-10-v1.1.md): v1.1 multi-model head-to-head benchmark report (Q8_0 + Q4_K_M decode & batched prefill GEMM).
+- [bench/results/2026-12-10.md](bench/results/2026-12-10.md): v1.0 M6 Q8_0 head-to-head benchmark report.
+- [docs/nixless-v1-report.html](docs/nixless-v1-report.html): standalone dark-theme engineering report.
 
 ## License
 

@@ -20,6 +20,7 @@ extern fn nixless_engine_kv_bytes(spec: *const abi.Spec) callconv(.c) usize;
 extern fn nixless_engine_init(state: *anyopaque, spec: *const abi.Spec, scratch: [*]u8, scratch_len: usize, kv: [*]u8, kv_len: usize) callconv(.c) i32;
 extern fn nixless_engine_forward(state: *anyopaque, token: u32, pos: u32) callconv(.c) u32;
 extern fn nixless_engine_forward_ex(state: *anyopaque, token: u32, pos: u32, compute_logits: u32) callconv(.c) u32;
+extern fn nixless_engine_prefill_batch(state: *anyopaque, tokens: [*]const u32, count: usize, start_pos: u32, compute_logits: u32) callconv(.c) u32;
 extern fn nixless_engine_sample_ex(
     state: *const anyopaque,
     temp_x1000: u32,
@@ -135,6 +136,15 @@ fn allocArena(bytes: usize, what: []const u8) []u8 {
     return @as([*]u8, @ptrFromInt(pa))[0 .. frames * pmm.FRAME];
 }
 
+/// Touch one byte per 4 KiB page on BSP at boot so KVM/EPT demand faults happen once
+/// during initialization instead of stalling the first inference request.
+fn prefaultArena(buf: []u8) void {
+    var off: usize = 0;
+    while (off < buf.len) : (off += pmm.FRAME) {
+        @as(*volatile u8, @ptrCast(&buf[off])).* = 0;
+    }
+}
+
 fn pickSimd(cmdline: []const u8) abi.SimdKind {
     var it = std.mem.tokenizeScalar(u8, cmdline, ' ');
     while (it.next()) |t| {
@@ -158,15 +168,18 @@ fn parseCmdlineUint(cmdline: []const u8, prefix: []const u8) ?u32 {
     return null;
 }
 
-fn pickMaxCtx(spec_template: *const abi.Spec, scratch_reserve: usize) u32 {
+fn pickMaxCtx(spec_template: *const abi.Spec) u32 {
     const free = pmm.freeBytes();
-    const budget = if (free > scratch_reserve + 64 * 1024 * 1024) free - scratch_reserve - 64 * 1024 * 1024 else 0;
     const candidates = [_]u32{ 4096, 2048, 1024, 512, 256 };
     for (candidates) |c| {
         const ctx = @min(c, spec_template.max_ctx);
         var tmp = spec_template.*;
         tmp.max_ctx = ctx;
-        if (nixless_engine_kv_bytes(&tmp) <= budget) return ctx;
+        const need_scratch = nixless_engine_scratch_bytes(&tmp);
+        const need_kv = nixless_engine_kv_bytes(&tmp);
+        if (need_scratch == std.math.maxInt(usize) or need_kv == std.math.maxInt(usize)) continue;
+        const total = need_scratch +| need_kv +| 64 * 1024 * 1024;
+        if (total <= free) return ctx;
     }
     return 0;
 }
@@ -280,7 +293,7 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
         .parallel = smp.runParallel,
     };
 
-    var max_ctx = pickMaxCtx(&spec, 20 * 1024 * 1024);
+    var max_ctx = pickMaxCtx(&spec);
     if (parseCmdlineUint(cmdline, "ctx=")) |req_ctx| {
         const clamped = std.math.clamp(req_ctx, 256, @min(c.n_ctx_train, @as(u32, MAX_KV_CTX)));
         if (clamped < max_ctx) max_ctx = clamped;
@@ -295,6 +308,8 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
     kv_cache_bytes = kv_len_bytes;
     const scratch = allocArena(scratch_len, "engine scratch");
     const kv = allocArena(kv_len_bytes, "kv cache");
+    prefaultArena(scratch);
+    prefaultArena(kv);
 
     if (nixless_engine_init(&engine_state, &spec, scratch.ptr, scratch.len, kv.ptr, kv.len) != 0) {
         model.fatal("E_SELFTEST", "engine init failed");
@@ -361,13 +376,9 @@ pub fn runBenchSuite() void {
     for (0..3) |run_idx| {
         kv_len = 0; // cold KV every run for honest prefill + decode timing
         const t_pre0 = clock.uptimeUs();
-        var pos: u32 = 0;
-        var next_tok: u32 = 0;
-        while (pos < n_prompt) : (pos += 1) {
-            const need_logits: u32 = if (pos + 1 == n_prompt) 1 else 0;
-            next_tok = nixless_engine_forward_ex(&engine_state, prompt_ids[pos], pos, need_logits);
-            kv_tokens[pos] = prompt_ids[pos];
-        }
+        var next_tok = nixless_engine_prefill_batch(&engine_state, &prompt_ids, n_prompt, 0, 1);
+        @memcpy(kv_tokens[0..n_prompt], prompt_ids[0..n_prompt]);
+        var pos: u32 = @intCast(n_prompt);
         kv_len = pos;
         const pre_us = clock.uptimeUs() - t_pre0;
 
@@ -413,14 +424,9 @@ pub fn runSerialDemo() void {
     serial.write(" tokens...\n");
 
     const t_pre0 = clock.uptimeUs();
-    var pos: u32 = 0;
-    var next_tok: u32 = 0;
-    for (prompt_ids[0..n_prompt], 0..) |tid, pi| {
-        const need_logits: u32 = if (pi + 1 == n_prompt) 1 else 0;
-        next_tok = nixless_engine_forward_ex(&engine_state, tid, pos, need_logits);
-        kv_tokens[pos] = tid;
-        pos += 1;
-    }
+    var next_tok = nixless_engine_prefill_batch(&engine_state, &prompt_ids, n_prompt, 0, 1);
+    @memcpy(kv_tokens[0..n_prompt], prompt_ids[0..n_prompt]);
+    var pos: u32 = @intCast(n_prompt);
     kv_len = pos;
     const pre_us = clock.uptimeUs() - t_pre0;
     last_prefill_x10 = rateX10(n_prompt, pre_us);
@@ -529,11 +535,14 @@ pub fn generate(
     const t_pre0 = clock.uptimeUs();
     var pos: u32 = @intCast(common);
     var aborted = false;
-    while (pos < n_prompt) : (pos += 1) {
-        const need_logits: u32 = if (pos + 1 == n_prompt) 1 else 0;
-        _ = nixless_engine_forward_ex(&engine_state, prompt_ids[pos], pos, need_logits);
-        kv_tokens[pos] = prompt_ids[pos];
-        kv_len = pos + 1;
+    while (pos < n_prompt) {
+        const rem = n_prompt - pos;
+        const chunk = @min(rem, 64);
+        const need_logits: u32 = if (pos + chunk == n_prompt) 1 else 0;
+        _ = nixless_engine_prefill_batch(&engine_state, prompt_ids[pos..].ptr, chunk, pos, need_logits);
+        @memcpy(kv_tokens[pos .. pos + chunk], prompt_ids[pos .. pos + chunk]);
+        pos += @intCast(chunk);
+        kv_len = pos;
         if (on_poll) |poll| {
             if (!poll(cb_ctx)) {
                 aborted = true;

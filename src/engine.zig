@@ -11,6 +11,7 @@ const BLOCK_BYTES = 34;
 const BLOCK_K = 256;
 const Q4K_BLOCK_BYTES = 144;
 const Q6K_BLOCK_BYTES = 210;
+pub const PREFILL_MAX_BATCH = 64;
 
 /// Must match `quant.ActBlock` and `simd.S` (40 bytes: f32 d, i32 bias, [32]i8 q).
 pub const ActBlock = extern struct {
@@ -41,6 +42,9 @@ extern fn q4k_matvec_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize,
 extern fn q4k_matvec_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
 extern fn q6k_matvec_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
 extern fn q6k_matvec_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
+extern fn q8_gemm_rows_avx2(w: [*]const u8, x: [*]const ActBlock, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
+extern fn q8_gemm_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlock, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
+extern fn q4k_gemm_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
 
 fn alignUp(v: usize, a: usize) usize {
     return (v + a - 1) & ~(a - 1);
@@ -329,6 +333,74 @@ pub fn matvecRowsTyped(
     }
 }
 
+/// Batched matrix multiplication across `batch` tokens (`y[t * y_stride + r] = dot(w[r], x[t])`).
+/// Uses register-blocked 4x8 / 4x4 / 1x8 assembly GEMM kernels for Q8_0 (AVX-512 VNNI & AVX2)
+/// and Q4_K (AVX-512 VNNI), and L1d-tiled 4-row-outer / token-inner loops for all other paths so
+/// every weight matrix streams from DRAM ONCE per batch instead of `batch` times.
+pub fn gemmRowsTyped(
+    simd: abi.SimdKind,
+    kind: u8,
+    w: [*]const u8,
+    x_f32: [*]const f32,
+    x_f32_stride: usize,
+    x_q8: [*]const ActBlock,
+    x_q8_stride: usize,
+    x_q8k: [*]const ActBlockK,
+    x_q8k_stride: usize,
+    cols: usize,
+    rows: usize,
+    batch: usize,
+    y: [*]f32,
+    y_stride: usize,
+) void {
+    if (rows == 0 or batch == 0) return;
+    if (batch == 1) {
+        matvecRowsTyped(simd, kind, w, x_f32, x_q8, x_q8k, cols, rows, y);
+        return;
+    }
+    const y_stride_bytes = y_stride * @sizeOf(f32);
+    if (kind == @intFromEnum(abi.QuantKind.q8_0)) {
+        const x_stride_bytes = x_q8_stride * @sizeOf(ActBlock);
+        switch (simd) {
+            .avx512_vnni => {
+                q8_gemm_rows_avx512vnni(w, x_q8, cols / BLOCK, rows, batch, y, y_stride_bytes, x_stride_bytes);
+                return;
+            },
+            .avx2 => {
+                q8_gemm_rows_avx2(w, x_q8, cols / BLOCK, rows, batch, y, y_stride_bytes, x_stride_bytes);
+                return;
+            },
+            .scalar => {},
+        }
+    } else if (kind == @intFromEnum(abi.QuantKind.q4_k) and simd == .avx512_vnni) {
+        const x_stride_bytes = x_q8k_stride * @sizeOf(ActBlockK);
+        q4k_gemm_rows_avx512vnni(w, x_q8k, cols / BLOCK_K, rows, batch, y, y_stride_bytes, x_stride_bytes);
+        return;
+    }
+
+    // L1d-tiled fallback (F16, Q6_K, AVX2 Q4_K, scalar): 4 weight rows (~2-8 KiB) stay L1d-hot across all `batch` tokens.
+    const rb = rowBytesFor(kind, cols);
+    var r: usize = 0;
+    while (r < rows) {
+        const chunk = @min(rows - r, 4);
+        const wr = w + r * rb;
+        for (0..batch) |t| {
+            matvecRowsTyped(
+                simd,
+                kind,
+                wr,
+                x_f32 + t * x_f32_stride,
+                x_q8 + t * x_q8_stride,
+                x_q8k + t * x_q8k_stride,
+                cols,
+                chunk,
+                y + t * y_stride + r,
+            );
+        }
+        r += chunk;
+    }
+}
+
 /// Dequantize one embedding row of any supported quant type (F16, Q8_0, Q4_K, Q6_K) into f32.
 fn dequantRow(w: [*]const u8, kind: u8, row: usize, cols: usize, out: []f32) void {
     switch (kind) {
@@ -448,7 +520,7 @@ pub const State = struct {
     eps: f32,
     simd: abi.SimdKind,
 
-    // Scratch buffers (all carved from caller-provided scratch arena)
+    // Scratch buffers (token 0 aliases the start of each batch buffer)
     x: []f32,
     xb: []f32,
     xb2: []f32,
@@ -462,6 +534,24 @@ pub const State = struct {
     act: []ActBlock,
     act_k: []ActBlockK,
     inv_freq: []f64, // [head_dim / 2]
+
+    // Batched prefill scratch (up to `batch_cap` tokens processed per layer pass)
+    batch_cap: usize,
+    xb2_stride: usize,
+    act_stride: usize,
+    act_k_stride: usize,
+    bx: [*]f32,
+    bxb: [*]f32,
+    bxb2: [*]f32,
+    bq: [*]f32,
+    bk: [*]f32,
+    bv: [*]f32,
+    bhb: [*]f32,
+    bhb2: [*]f32,
+    bact: [*]ActBlock,
+    bact_k: [*]ActBlockK,
+    bcos: [*]f32,
+    bsin: [*]f32,
 
     // KV cache: [n_layer][n_kv][max_ctx][head_dim] stored as f16 bits (u16)
     k_cache: [*]u16,
@@ -486,21 +576,25 @@ pub const State = struct {
         const max_act_blocks = max_act_cols / BLOCK;
         const max_act_k_blocks = @max(max_act_cols / BLOCK_K, 1);
         const att_elems = std.math.mul(usize, spec.n_head, spec.max_ctx) catch return std.math.maxInt(usize);
+        const bcap: usize = @min(@as(usize, PREFILL_MAX_BATCH), @max(@as(usize, spec.max_ctx), 1));
+        const xb2_w = @max(d, aw);
 
         var off: usize = 0;
-        off = bumpChecked(off, 64, d, @sizeOf(f32)) orelse return std.math.maxInt(usize); // x
-        off = bumpChecked(off, 64, d, @sizeOf(f32)) orelse return std.math.maxInt(usize); // xb
-        off = bumpChecked(off, 64, @max(d, aw), @sizeOf(f32)) orelse return std.math.maxInt(usize); // xb2
-        off = bumpChecked(off, 64, aw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // q
-        off = bumpChecked(off, 64, kw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // k
-        off = bumpChecked(off, 64, kw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // v
-        off = bumpChecked(off, 64, ff, @sizeOf(f32)) orelse return std.math.maxInt(usize); // hb
-        off = bumpChecked(off, 64, ff, @sizeOf(f32)) orelse return std.math.maxInt(usize); // hb2
+        off = bumpChecked(off, 64, bcap * d, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bx
+        off = bumpChecked(off, 64, bcap * d, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bxb
+        off = bumpChecked(off, 64, bcap * xb2_w, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bxb2
+        off = bumpChecked(off, 64, bcap * aw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bq
+        off = bumpChecked(off, 64, bcap * kw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bk
+        off = bumpChecked(off, 64, bcap * kw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bv
+        off = bumpChecked(off, 64, bcap * ff, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bhb
+        off = bumpChecked(off, 64, bcap * ff, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bhb2
         off = bumpChecked(off, 64, att_elems, @sizeOf(f32)) orelse return std.math.maxInt(usize); // att
         off = bumpChecked(off, 64, spec.vocab, @sizeOf(f32)) orelse return std.math.maxInt(usize); // logits
-        off = bumpChecked(off, 64, max_act_blocks, @sizeOf(ActBlock)) orelse return std.math.maxInt(usize); // act
-        off = bumpChecked(off, 64, max_act_k_blocks, @sizeOf(ActBlockK)) orelse return std.math.maxInt(usize); // act_k
+        off = bumpChecked(off, 64, bcap * max_act_blocks, @sizeOf(ActBlock)) orelse return std.math.maxInt(usize); // bact
+        off = bumpChecked(off, 64, bcap * max_act_k_blocks, @sizeOf(ActBlockK)) orelse return std.math.maxInt(usize); // bact_k
         off = bumpChecked(off, 64, hd / 2, @sizeOf(f64)) orelse return std.math.maxInt(usize); // inv_freq
+        off = bumpChecked(off, 64, bcap * (hd / 2), @sizeOf(f32)) orelse return std.math.maxInt(usize); // bcos
+        off = bumpChecked(off, 64, bcap * (hd / 2), @sizeOf(f32)) orelse return std.math.maxInt(usize); // bsin
         const total = std.math.add(usize, off, 4095) catch return std.math.maxInt(usize);
         return total & ~@as(usize, 4095);
     }
@@ -553,21 +647,25 @@ pub const State = struct {
         const max_act_cols = @max(@max(d, ff), aw);
         const max_act_blocks = max_act_cols / BLOCK;
         const max_act_k_blocks = @max(max_act_cols / BLOCK_K, 1);
+        const bcap: usize = @min(@as(usize, PREFILL_MAX_BATCH), @max(@as(usize, spec.max_ctx), 1));
+        const xb2_w = @max(d, aw);
 
         var cur: usize = 0;
-        const x = carve(f32, scratch, &cur, d) orelse return false;
-        const xb = carve(f32, scratch, &cur, d) orelse return false;
-        const xb2 = carve(f32, scratch, &cur, @max(d, aw)) orelse return false;
-        const q = carve(f32, scratch, &cur, aw) orelse return false;
-        const k = carve(f32, scratch, &cur, kw) orelse return false;
-        const v = carve(f32, scratch, &cur, kw) orelse return false;
-        const hb = carve(f32, scratch, &cur, ff) orelse return false;
-        const hb2 = carve(f32, scratch, &cur, ff) orelse return false;
+        const bx = carve(f32, scratch, &cur, bcap * d) orelse return false;
+        const bxb = carve(f32, scratch, &cur, bcap * d) orelse return false;
+        const bxb2 = carve(f32, scratch, &cur, bcap * xb2_w) orelse return false;
+        const bq = carve(f32, scratch, &cur, bcap * aw) orelse return false;
+        const bk = carve(f32, scratch, &cur, bcap * kw) orelse return false;
+        const bv = carve(f32, scratch, &cur, bcap * kw) orelse return false;
+        const bhb = carve(f32, scratch, &cur, bcap * ff) orelse return false;
+        const bhb2 = carve(f32, scratch, &cur, bcap * ff) orelse return false;
         const att = carve(f32, scratch, &cur, @as(usize, spec.n_head) * spec.max_ctx) orelse return false;
         const logits = carve(f32, scratch, &cur, spec.vocab) orelse return false;
-        const act = carve(ActBlock, scratch, &cur, max_act_blocks) orelse return false;
-        const act_k = carve(ActBlockK, scratch, &cur, max_act_k_blocks) orelse return false;
+        const bact = carve(ActBlock, scratch, &cur, bcap * max_act_blocks) orelse return false;
+        const bact_k = carve(ActBlockK, scratch, &cur, bcap * max_act_k_blocks) orelse return false;
         const inv_freq = carve(f64, scratch, &cur, hd / 2) orelse return false;
+        const bcos = carve(f32, scratch, &cur, bcap * (hd / 2)) orelse return false;
+        const bsin = carve(f32, scratch, &cur, bcap * (hd / 2)) orelse return false;
 
         const ln_base = math.lnF64(@as(f64, rope_base));
         const hd_f: f64 = @floatFromInt(hd);
@@ -591,19 +689,35 @@ pub const State = struct {
             .rope_base = rope_base,
             .eps = eps,
             .simd = @enumFromInt(spec.simd_kind),
-            .x = x,
-            .xb = xb,
-            .xb2 = xb2,
-            .q = q,
-            .k = k,
-            .v = v,
-            .hb = hb,
-            .hb2 = hb2,
+            .x = bx[0..d],
+            .xb = bxb[0..d],
+            .xb2 = bxb2[0..xb2_w],
+            .q = bq[0..aw],
+            .k = bk[0..kw],
+            .v = bv[0..kw],
+            .hb = bhb[0..ff],
+            .hb2 = bhb2[0..ff],
             .att = att,
             .logits = logits,
-            .act = act,
-            .act_k = act_k,
+            .act = bact[0..max_act_blocks],
+            .act_k = bact_k[0..max_act_k_blocks],
             .inv_freq = inv_freq,
+            .batch_cap = bcap,
+            .xb2_stride = xb2_w,
+            .act_stride = max_act_blocks,
+            .act_k_stride = max_act_k_blocks,
+            .bx = bx.ptr,
+            .bxb = bxb.ptr,
+            .bxb2 = bxb2.ptr,
+            .bq = bq.ptr,
+            .bk = bk.ptr,
+            .bv = bv.ptr,
+            .bhb = bhb.ptr,
+            .bhb2 = bhb2.ptr,
+            .bact = bact.ptr,
+            .bact_k = bact_k.ptr,
+            .bcos = bcos.ptr,
+            .bsin = bsin.ptr,
             .k_cache = kv_u16,
             .v_cache = kv_u16 + total_kv_elems,
             .kv_layer_elems = kv_layer_elems,
@@ -994,6 +1108,562 @@ pub const State = struct {
     pub fn forward(self: *State, token: u32, pos: u32) u32 {
         return self.forwardEx(token, pos, true);
     }
+
+    // --- Batched prefill GEMM workers (v1.1) ---
+
+    const NormQuantBatchJob = struct {
+        self: *State,
+        src: [*]const f32,
+        src_stride: usize,
+        dst: [*]f32,
+        dst_stride: usize,
+        weight: ?[*]align(1) const f32,
+        cols: usize,
+        batch: usize,
+        need_q8: bool,
+        need_q8k: bool,
+    };
+
+    fn normQuantBatchWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
+        const j: *const NormQuantBatchJob = @ptrFromInt(ctx);
+        const s = j.self;
+        const t_start = j.batch * idx / count;
+        const t_end = j.batch * (idx + 1) / count;
+        for (t_start..t_end) |t| {
+            const x_in = j.src[t * j.src_stride ..][0..j.cols];
+            var q_src: []const f32 = x_in;
+            if (j.weight) |w| {
+                const dst_t = j.dst[t * j.dst_stride ..][0..j.cols];
+                rmsnorm(dst_t, x_in, w, s.eps);
+                q_src = dst_t;
+            }
+            if (j.need_q8) {
+                quantizeRow(q_src, s.bact[t * s.act_stride ..][0 .. j.cols / BLOCK]);
+            }
+            if (j.need_q8k) {
+                quantizeRowQ8K(q_src, s.bact_k[t * s.act_k_stride ..][0 .. j.cols / BLOCK_K]);
+            }
+        }
+    }
+
+    fn dispatchNormQuantBatch(
+        self: *State,
+        src: [*]const f32,
+        src_stride: usize,
+        dst: [*]f32,
+        dst_stride: usize,
+        weight: ?[*]align(1) const f32,
+        cols: usize,
+        batch: usize,
+        need_q8: bool,
+        need_q8k: bool,
+    ) void {
+        var job: NormQuantBatchJob = .{
+            .self = self,
+            .src = src,
+            .src_stride = src_stride,
+            .dst = dst,
+            .dst_stride = dst_stride,
+            .weight = weight,
+            .cols = cols,
+            .batch = batch,
+            .need_q8 = need_q8,
+            .need_q8k = need_q8k,
+        };
+        if (self.spec.parallel) |par| {
+            par(normQuantBatchWorker, @intFromPtr(&job));
+        } else {
+            normQuantBatchWorker(0, 1, @intFromPtr(&job));
+        }
+    }
+
+    const GemmJob = struct {
+        simd: abi.SimdKind,
+        kind: u8,
+        w: [*]const u8,
+        x_f32: [*]const f32,
+        x_f32_stride: usize,
+        x_q8: [*]const ActBlock,
+        x_q8_stride: usize,
+        x_q8k: [*]const ActBlockK,
+        x_q8k_stride: usize,
+        cols: usize,
+        rows: usize,
+        batch: usize,
+        y: [*]f32,
+        y_stride: usize,
+    };
+
+    fn gemmWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
+        const j: *const GemmJob = @ptrFromInt(ctx);
+        const start = j.rows * idx / count;
+        const end = j.rows * (idx + 1) / count;
+        if (start >= end) return;
+        const rb = rowBytesFor(j.kind, j.cols);
+        gemmRowsTyped(
+            j.simd,
+            j.kind,
+            j.w + start * rb,
+            j.x_f32,
+            j.x_f32_stride,
+            j.x_q8,
+            j.x_q8_stride,
+            j.x_q8k,
+            j.x_q8k_stride,
+            j.cols,
+            end - start,
+            j.batch,
+            j.y + start,
+            j.y_stride,
+        );
+    }
+
+    fn dispatchGemm(
+        self: *State,
+        w: [*]const u8,
+        kind: u8,
+        x_f32: [*]const f32,
+        x_f32_stride: usize,
+        cols: usize,
+        rows: usize,
+        batch: usize,
+        y: [*]f32,
+        y_stride: usize,
+    ) void {
+        var job: GemmJob = .{
+            .simd = self.simd,
+            .kind = kind,
+            .w = w,
+            .x_f32 = x_f32,
+            .x_f32_stride = x_f32_stride,
+            .x_q8 = self.bact,
+            .x_q8_stride = self.act_stride,
+            .x_q8k = self.bact_k,
+            .x_q8k_stride = self.act_k_stride,
+            .cols = cols,
+            .rows = rows,
+            .batch = batch,
+            .y = y,
+            .y_stride = y_stride,
+        };
+        if (self.spec.parallel) |par| {
+            par(gemmWorker, @intFromPtr(&job));
+        } else {
+            gemmWorker(0, 1, @intFromPtr(&job));
+        }
+    }
+
+    const MultiGemmJob = struct {
+        simd: abi.SimdKind,
+        x_f32: [*]const f32,
+        x_f32_stride: usize,
+        x_q8: [*]const ActBlock,
+        x_q8_stride: usize,
+        x_q8k: [*]const ActBlockK,
+        x_q8k_stride: usize,
+        cols: usize,
+        batch: usize,
+        n_mats: usize,
+        kinds: [3]u8,
+        w: [3][*]const u8,
+        y: [3][*]f32,
+        y_strides: [3]usize,
+        rows: [3]usize,
+        total_rows: usize,
+    };
+
+    fn multiGemmWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
+        const j: *const MultiGemmJob = @ptrFromInt(ctx);
+        const g_start = j.total_rows * idx / count;
+        const g_end = j.total_rows * (idx + 1) / count;
+        if (g_start >= g_end) return;
+        var base: usize = 0;
+        for (0..j.n_mats) |m| {
+            const m_end = base + j.rows[m];
+            const lo = @max(g_start, base);
+            const hi = @min(g_end, m_end);
+            if (lo < hi) {
+                const local_start = lo - base;
+                const rb = rowBytesFor(j.kinds[m], j.cols);
+                gemmRowsTyped(
+                    j.simd,
+                    j.kinds[m],
+                    j.w[m] + local_start * rb,
+                    j.x_f32,
+                    j.x_f32_stride,
+                    j.x_q8,
+                    j.x_q8_stride,
+                    j.x_q8k,
+                    j.x_q8k_stride,
+                    j.cols,
+                    hi - lo,
+                    j.batch,
+                    j.y[m] + local_start,
+                    j.y_strides[m],
+                );
+            }
+            base = m_end;
+        }
+    }
+
+    const GateUpSiluBatchJob = struct {
+        simd: abi.SimdKind,
+        t_gate: u8,
+        t_up: u8,
+        x_f32: [*]const f32,
+        x_f32_stride: usize,
+        x_q8: [*]const ActBlock,
+        x_q8_stride: usize,
+        x_q8k: [*]const ActBlockK,
+        x_q8k_stride: usize,
+        cols: usize,
+        w_gate: [*]const u8,
+        w_up: [*]const u8,
+        bhb: [*]f32,
+        bhb2: [*]f32,
+        ff: usize,
+        batch: usize,
+    };
+
+    fn gateUpSiluBatchWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
+        const j: *const GateUpSiluBatchJob = @ptrFromInt(ctx);
+        const start = j.ff * idx / count;
+        const end = j.ff * (idx + 1) / count;
+        if (start >= end) return;
+        const rows = end - start;
+        const rb_g = rowBytesFor(j.t_gate, j.cols);
+        const rb_u = rowBytesFor(j.t_up, j.cols);
+        gemmRowsTyped(j.simd, j.t_gate, j.w_gate + start * rb_g, j.x_f32, j.x_f32_stride, j.x_q8, j.x_q8_stride, j.x_q8k, j.x_q8k_stride, j.cols, rows, j.batch, j.bhb + start, j.ff);
+        gemmRowsTyped(j.simd, j.t_up, j.w_up + start * rb_u, j.x_f32, j.x_f32_stride, j.x_q8, j.x_q8_stride, j.x_q8k, j.x_q8k_stride, j.cols, rows, j.batch, j.bhb2 + start, j.ff);
+        for (0..j.batch) |t| {
+            const g_row = j.bhb + t * j.ff;
+            const u_row = j.bhb2 + t * j.ff;
+            for (start..end) |i| {
+                g_row[i] = math.silu(g_row[i]) * u_row[i];
+            }
+        }
+    }
+
+    const RopeKvBatchJob = struct {
+        self: *State,
+        layer: *const abi.LayerPtrs,
+        layer_idx: usize,
+        start_pos: usize,
+        batch: usize,
+    };
+
+    fn ropeKvBatchWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
+        const j: *const RopeKvBatchJob = @ptrFromInt(ctx);
+        const s = j.self;
+        const layer = j.layer;
+        const t_start = j.batch * idx / count;
+        const t_end = j.batch * (idx + 1) / count;
+        const n_head: usize = s.spec.n_head;
+        const n_kv: usize = s.spec.n_kv;
+        const hd: usize = s.spec.head_dim;
+        const half_hd = hd / 2;
+        const aw = n_head * hd;
+        const kw = n_kv * hd;
+        const neox = s.spec.rope_neox != 0;
+        const k_layer = s.k_cache + j.layer_idx * s.kv_layer_elems;
+        const v_layer = s.v_cache + j.layer_idx * s.kv_layer_elems;
+
+        for (t_start..t_end) |t| {
+            const qt = s.bq[t * aw ..][0..aw];
+            const kt_buf = s.bk[t * kw ..][0..kw];
+            const vt_buf = s.bv[t * kw ..][0..kw];
+            const cos_t = s.bcos[t * half_hd ..][0..half_hd];
+            const sin_t = s.bsin[t * half_hd ..][0..half_hd];
+
+            if (layer.bq) |bq_w| {
+                for (0..aw) |i| qt[i] += bq_w[i];
+            }
+            if (layer.bk) |bk_w| {
+                for (0..kw) |i| kt_buf[i] += bk_w[i];
+            }
+            if (layer.bv) |bv_w| {
+                for (0..kw) |i| vt_buf[i] += bv_w[i];
+            }
+
+            for (0..n_head) |h| {
+                const qh = qt[h * hd ..][0..hd];
+                if (layer.q_norm) |qn| rmsnormInPlace(qh, qn, s.eps);
+                if (neox) {
+                    for (0..half_hd) |i| {
+                        const x0 = qh[i];
+                        const x1 = qh[i + half_hd];
+                        qh[i] = x0 * cos_t[i] - x1 * sin_t[i];
+                        qh[i + half_hd] = x0 * sin_t[i] + x1 * cos_t[i];
+                    }
+                } else {
+                    for (0..half_hd) |i| {
+                        const x0 = qh[2 * i];
+                        const x1 = qh[2 * i + 1];
+                        qh[2 * i] = x0 * cos_t[i] - x1 * sin_t[i];
+                        qh[2 * i + 1] = x0 * sin_t[i] + x1 * cos_t[i];
+                    }
+                }
+            }
+
+            const pos = j.start_pos + t;
+            for (0..n_kv) |h| {
+                const kh = kt_buf[h * hd ..][0..hd];
+                const vh = vt_buf[h * hd ..][0..hd];
+                if (layer.k_norm) |kn| rmsnormInPlace(kh, kn, s.eps);
+                if (neox) {
+                    for (0..half_hd) |i| {
+                        const x0 = kh[i];
+                        const x1 = kh[i + half_hd];
+                        kh[i] = x0 * cos_t[i] - x1 * sin_t[i];
+                        kh[i + half_hd] = x0 * sin_t[i] + x1 * cos_t[i];
+                    }
+                } else {
+                    for (0..half_hd) |i| {
+                        const x0 = kh[2 * i];
+                        const x1 = kh[2 * i + 1];
+                        kh[2 * i] = x0 * cos_t[i] - x1 * sin_t[i];
+                        kh[2 * i + 1] = x0 * sin_t[i] + x1 * cos_t[i];
+                    }
+                }
+                const kc = k_layer + h * s.kv_head_elems + pos * hd;
+                const vc = v_layer + h * s.kv_head_elems + pos * hd;
+                for (0..hd) |i| {
+                    kc[i] = math.f32ToF16Bits(kh[i]);
+                    vc[i] = math.f32ToF16Bits(vh[i]);
+                }
+            }
+        }
+    }
+
+    const AttnBatchJob = struct {
+        self: *State,
+        layer_idx: usize,
+        start_pos: usize,
+        batch: usize,
+        scale: f32,
+    };
+
+    fn attnBatchWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
+        const j: *const AttnBatchJob = @ptrFromInt(ctx);
+        const s = j.self;
+        const n_head: usize = s.spec.n_head;
+        const h_start = n_head * idx / count;
+        const h_end = n_head * (idx + 1) / count;
+        const hd: usize = s.spec.head_dim;
+        const aw = n_head * hd;
+        const kv_mul: usize = n_head / s.spec.n_kv;
+        const k_layer = s.k_cache + j.layer_idx * s.kv_layer_elems;
+        const v_layer = s.v_cache + j.layer_idx * s.kv_layer_elems;
+
+        for (h_start..h_end) |h| {
+            const kv_h = h / kv_mul;
+            const k_head = k_layer + kv_h * s.kv_head_elems;
+            const v_head = v_layer + kv_h * s.kv_head_elems;
+            const att_base = s.att[h * s.spec.max_ctx ..];
+
+            for (0..j.batch) |bt| {
+                const seq_len = j.start_pos + bt + 1;
+                const q_h = s.bq[bt * aw + h * hd ..][0..hd];
+                const att_h = att_base[0..seq_len];
+
+                var max_score: f32 = -std.math.inf(f32);
+                for (0..seq_len) |t| {
+                    const kt = k_head + t * hd;
+                    var dot: f32 = 0.0;
+                    var i: usize = 0;
+                    while (i + 8 <= hd) : (i += 8) {
+                        const qv: @Vector(8, f32) = q_h[i..][0..8].*;
+                        const kv16: @Vector(8, f16) = @bitCast(kt[i..][0..8].*);
+                        const kv: @Vector(8, f32) = @floatCast(kv16);
+                        const prod: [8]f32 = qv * kv;
+                        inline for (0..8) |lane| dot += prod[lane];
+                    }
+                    while (i < hd) : (i += 1) dot += q_h[i] * math.f16ToF32(kt[i]);
+                    const sc = dot * j.scale;
+                    att_h[t] = sc;
+                    if (sc > max_score) max_score = sc;
+                }
+
+                var sum: f32 = 0.0;
+                for (0..seq_len) |t| {
+                    const e = math.expf(att_h[t] - max_score);
+                    att_h[t] = e;
+                    sum += e;
+                }
+                const inv_sum = 1.0 / sum;
+                for (0..seq_len) |t| att_h[t] *= inv_sum;
+
+                const out_h = s.bxb2[bt * s.xb2_stride + h * hd ..][0..hd];
+                @memset(out_h, 0.0);
+                for (0..seq_len) |t| {
+                    const a = att_h[t];
+                    const av: @Vector(8, f32) = @splat(a);
+                    const vt = v_head + t * hd;
+                    var i: usize = 0;
+                    while (i + 8 <= hd) : (i += 8) {
+                        const ov: @Vector(8, f32) = out_h[i..][0..8].*;
+                        const vv16: @Vector(8, f16) = @bitCast(vt[i..][0..8].*);
+                        const vv: @Vector(8, f32) = @floatCast(vv16);
+                        out_h[i..][0..8].* = ov + av * vv;
+                    }
+                    while (i < hd) : (i += 1) out_h[i] += a * math.f16ToF32(vt[i]);
+                }
+            }
+        }
+    }
+
+    /// Batched causal prompt prefill: streams each layer's weight matrices from DRAM ONCE per
+    /// chunk of up to `PREFILL_MAX_BATCH` (64) tokens instead of once per token.
+    /// Produces 0-ULP bit-identical KV states and logits to sequential `forwardEx` on Q8_0.
+    pub fn prefillBatch(self: *State, tokens: []const u32, start_pos: u32, compute_logits: bool) u32 {
+        if (tokens.len == 0) return 0;
+        if (@as(usize, start_pos) + tokens.len > self.spec.max_ctx) return 0;
+        if (tokens.len == 1) return self.forwardEx(tokens[0], start_pos, compute_logits);
+
+        const d: usize = self.spec.n_embd;
+        const ff: usize = self.spec.n_ff;
+        const n_head: usize = self.spec.n_head;
+        const n_kv: usize = self.spec.n_kv;
+        const hd: usize = self.spec.head_dim;
+        const half_hd = hd / 2;
+        const aw = n_head * hd;
+        const kw = n_kv * hd;
+        const attn_scale: f32 = 1.0 / math.sqrtf(@as(f32, @floatFromInt(hd)));
+
+        var offset: usize = 0;
+        while (offset < tokens.len) {
+            const batch = @min(tokens.len - offset, self.batch_cap);
+            const is_last_chunk = (offset + batch == tokens.len);
+            const cur_pos: usize = @as(usize, start_pos) + offset;
+            if (batch == 1) {
+                const res = self.forwardEx(tokens[offset], @intCast(cur_pos), is_last_chunk and compute_logits);
+                if (is_last_chunk) return res;
+                offset += 1;
+                continue;
+            }
+
+            // 1. Embeddings + RoPE sin/cos for all tokens in this chunk
+            for (0..batch) |t| {
+                const tid = tokens[offset + t];
+                if (tid >= self.spec.vocab) return 0;
+                dequantRow(self.spec.tok_embd, self.spec.t_tok_embd, tid, d, self.bx[t * d ..][0..d]);
+                const pos_f: f64 = @floatFromInt(cur_pos + t);
+                const cos_t = self.bcos[t * half_hd ..][0..half_hd];
+                const sin_t = self.bsin[t * half_hd ..][0..half_hd];
+                for (0..half_hd) |i| {
+                    const sc = math.sinCosF64(pos_f * self.inv_freq[i]);
+                    cos_t[i] = @floatCast(sc.c);
+                    sin_t[i] = @floatCast(sc.s);
+                }
+            }
+
+            // 2. Transformer layers (each weight matrix read ONCE per chunk)
+            for (0..self.spec.n_layer) |l| {
+                const layer = &self.spec.layers[l];
+
+                // Pre-attention RMSNorm + quantize + fused QKV GEMM
+                const qkv_q8 = layer.t_wq == 8 or layer.t_wk == 8 or layer.t_wv == 8;
+                const qkv_k = isKQuant(layer.t_wq) or isKQuant(layer.t_wk) or isKQuant(layer.t_wv);
+                self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, layer.attn_norm, d, batch, qkv_q8, qkv_k);
+
+                var qkv_job: MultiGemmJob = .{
+                    .simd = self.simd,
+                    .x_f32 = self.bxb,
+                    .x_f32_stride = d,
+                    .x_q8 = self.bact,
+                    .x_q8_stride = self.act_stride,
+                    .x_q8k = self.bact_k,
+                    .x_q8k_stride = self.act_k_stride,
+                    .cols = d,
+                    .batch = batch,
+                    .n_mats = 3,
+                    .kinds = .{ layer.t_wq, layer.t_wk, layer.t_wv },
+                    .w = .{ layer.wq, layer.wk, layer.wv },
+                    .y = .{ self.bq, self.bk, self.bv },
+                    .y_strides = .{ aw, kw, kw },
+                    .rows = .{ aw, kw, kw },
+                    .total_rows = aw + kw + kw,
+                };
+                if (self.spec.parallel) |par| {
+                    par(multiGemmWorker, @intFromPtr(&qkv_job));
+                } else {
+                    multiGemmWorker(0, 1, @intFromPtr(&qkv_job));
+                }
+
+                // QKV bias + Q/K norm + RoPE + KV cache store
+                var rk_job: RopeKvBatchJob = .{ .self = self, .layer = layer, .layer_idx = l, .start_pos = cur_pos, .batch = batch };
+                if (self.spec.parallel) |par| {
+                    par(ropeKvBatchWorker, @intFromPtr(&rk_job));
+                } else {
+                    ropeKvBatchWorker(0, 1, @intFromPtr(&rk_job));
+                }
+
+                // Causal GQA attention across heads & all tokens in chunk
+                var att_job: AttnBatchJob = .{ .self = self, .layer_idx = l, .start_pos = cur_pos, .batch = batch, .scale = attn_scale };
+                if (self.spec.parallel) |par| {
+                    par(attnBatchWorker, @intFromPtr(&att_job));
+                } else {
+                    attnBatchWorker(0, 1, @intFromPtr(&att_job));
+                }
+
+                // Attention output projection (`wo`) + residual
+                self.dispatchNormQuantBatch(self.bxb2, self.xb2_stride, self.bxb2, self.xb2_stride, null, aw, batch, layer.t_wo == 8, isKQuant(layer.t_wo));
+                self.dispatchGemm(layer.wo, layer.t_wo, self.bxb2, self.xb2_stride, aw, d, batch, self.bxb, d);
+                for (0..batch * d) |i| self.bx[i] += self.bxb[i];
+
+                // Pre-FFN RMSNorm + fused Gate+Up+SwiGLU GEMM + Down GEMM + residual
+                const ffn_q8 = layer.t_gate == 8 or layer.t_up == 8;
+                const ffn_k = isKQuant(layer.t_gate) or isKQuant(layer.t_up);
+                self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, layer.ffn_norm, d, batch, ffn_q8, ffn_k);
+
+                var gu_job: GateUpSiluBatchJob = .{
+                    .simd = self.simd,
+                    .t_gate = layer.t_gate,
+                    .t_up = layer.t_up,
+                    .x_f32 = self.bxb,
+                    .x_f32_stride = d,
+                    .x_q8 = self.bact,
+                    .x_q8_stride = self.act_stride,
+                    .x_q8k = self.bact_k,
+                    .x_q8k_stride = self.act_k_stride,
+                    .cols = d,
+                    .w_gate = layer.w_gate,
+                    .w_up = layer.w_up,
+                    .bhb = self.bhb,
+                    .bhb2 = self.bhb2,
+                    .ff = ff,
+                    .batch = batch,
+                };
+                if (self.spec.parallel) |par| {
+                    par(gateUpSiluBatchWorker, @intFromPtr(&gu_job));
+                } else {
+                    gateUpSiluBatchWorker(0, 1, @intFromPtr(&gu_job));
+                }
+
+                self.dispatchNormQuantBatch(self.bhb, ff, self.bhb, ff, null, ff, batch, layer.t_down == 8, isKQuant(layer.t_down));
+                self.dispatchGemm(layer.w_down, layer.t_down, self.bhb, ff, ff, d, batch, self.bxb, d);
+                for (0..batch * d) |i| self.bx[i] += self.bxb[i];
+            }
+
+            if (is_last_chunk and compute_logits) {
+                const last_x = self.bx[(batch - 1) * d ..][0..d];
+                rmsnorm(self.xb, last_x, self.spec.out_norm, self.eps);
+                self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, self.logits.ptr);
+
+                var best_id: u32 = 0;
+                var best_val: f32 = self.logits[0];
+                for (1..self.spec.vocab) |i| {
+                    if (self.logits[i] > best_val) {
+                        best_val = self.logits[i];
+                        best_id = @intCast(i);
+                    }
+                }
+                return best_id;
+            }
+            offset += batch;
+        }
+        return 0;
+    }
     fn isRecent(tid: u32, recent: ?[*]const u32, recent_len: usize) bool {
         const ptr = recent orelse return false;
         for (0..recent_len) |i| {
@@ -1258,6 +1928,17 @@ export fn nixless_engine_forward(state_mem: *anyopaque, token: u32, pos: u32) ca
 export fn nixless_engine_forward_ex(state_mem: *anyopaque, token: u32, pos: u32, compute_logits: u32) callconv(.c) u32 {
     const st: *State = @ptrCast(@alignCast(state_mem));
     return st.forwardEx(token, pos, compute_logits != 0);
+}
+
+export fn nixless_engine_prefill_batch(
+    state_mem: *anyopaque,
+    tokens: [*]const u32,
+    count: usize,
+    start_pos: u32,
+    compute_logits: u32,
+) callconv(.c) u32 {
+    const st: *State = @ptrCast(@alignCast(state_mem));
+    return st.prefillBatch(tokens[0..count], start_pos, compute_logits != 0);
 }
 
 export fn nixless_engine_sample(

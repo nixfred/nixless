@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nixless v1.0 Engineering Report</title>
+<title>Nixless v1.1 Engineering Report</title>
 <style>
   :root {
     --bg: #070b10;
@@ -118,29 +118,29 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="eyebrow">NIXLESS v1.0 // BARE-METAL LLM APPLIANCE OS + CUSTOM x86-64 Q35 BIOS</div>
-    <h1>All Milestones M0 through M7 Complete</h1>
-    <p class="sub">Written from scratch in Zig 0.16.0 and x86-64 assembly. Zero libc, zero Linux, zero shell, zero userland. Verified across SeaBIOS, OVMF UEFI, custom 11.5 KiB q35 firmware, and VirtIO-blk on 16-vCPU Zen 5 KVM.</p>
+    <div class="eyebrow">NIXLESS v1.1.0 // BARE-METAL LLM APPLIANCE OS + CUSTOM x86-64 Q35 BIOS</div>
+    <h1>M0 through M7 + v1.1 Performance Release</h1>
+    <p class="sub">Written from scratch in Zig 0.16.0 and x86-64 assembly. Zero libc, zero Linux, zero shell, zero userland. 4-row vectorized Q8_0/Q4_K/Q6_K kernels, register-blocked batched prefill GEMM, and custom 11.5 KiB q35 firmware on 16-vCPU Zen 5 KVM.</p>
     <div class="pill-row">
-      <span class="pill">31/31 host tests</span>
+      <span class="pill">33/33 host tests (17s)</span>
       <span class="pill">5/5 real GGUFs 64/64 exact</span>
-      <span class="pill">122.0 tok/s mean / 139.2 peak</span>
-      <span class="pill">0.017% to 0.050% idle CPU</span>
-      <span class="pill">16/16 fault &amp; panic gates</span>
+      <span class="pill">990.5 tok/s Q8_0 pp34 (1,006.5 peak)</span>
+      <span class="pill">145.4 tok/s Q4_K_M tg64 (150.9 peak)</span>
+      <span class="pill">0.017% idle CPU</span>
       <span class="pill">Grok Build audited</span>
     </div>
   </header>
 
   <div class="grid">
     <div class="kpi">
-      <div class="label">16t AVX-512 Decode (Qwen3-0.6B)</div>
-      <div class="val">122.0 tok/s</div>
-      <div class="note">Peak 139.2 tok/s (89.2% DRAM BW) vs 113.3 tok/s on llama.cpp (+7.7%)</div>
+      <div class="label">16t Q8_0 Prefill (pp34)</div>
+      <div class="val">990.5 tok/s</div>
+      <div class="note">Peak 1,006.5 tok/s (6.4x-7.25x vs v1.0), beating llama.cpp 981.2 tok/s (+0.9%)</div>
     </div>
     <div class="kpi">
-      <div class="label">Custom q35 BIOS ROM</div>
-      <div class="val">11.5 KiB</div>
-      <div class="note">256 KiB ROM, reset vector 0xFFFFFFF0 to HTTP ready in 292 ms kernel time</div>
+      <div class="label">16t Q4_K_M Decode (Qwen3-0.6B)</div>
+      <div class="val">145.4 tok/s</div>
+      <div class="note">Peak 150.9 tok/s (2.36x vs v1.0, 91.2%-94.7% of llama.cpp); Llama-1B 81.2 tok/s (3.04x)</div>
     </div>
     <div class="kpi">
       <div class="label">60s Post-Request Idle CPU</div>
@@ -150,43 +150,58 @@
     <div class="kpi">
       <div class="label">Multi-Model Exact Parity</div>
       <div class="val">5 / 5 (64/64)</div>
-      <div class="note">Qwen3 Q8_0/Q4_K_M, Qwen2.5 Q8_0, Llama-3.2 Q4_K_M, SmolLM2 F16</div>
+      <div class="note">0-ULP Q8_0/Q4_K GEMM parity; Qwen3, Qwen2.5, Llama-3.2, SmolLM2</div>
     </div>
   </div>
 
   <section>
-    <h2>01 // Head-to-Head Decode Speed (16-vCPU Zen 5 KVM, Qwen3-0.6B Q8_0, tg64)</h2>
+    <h2>01 // Head-to-Head v1.1 Performance (16-vCPU Zen 5 KVM, AVX-512 VNNI)</h2>
     <div class="bar-row">
-      <span>Nixless AVX-512 Peak</span>
+      <span>Nixless v1.1 Q8_0 pp34</span>
       <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
-      <span class="ok">139.2 tok/s</span>
+      <span class="ok">990.5 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless GRUB 16t Mean</span>
-      <div class="bar-track"><div class="bar-fill" style="width: 87.6%"></div></div>
-      <span class="ok">122.0 tok/s</span>
+      <span>llama.cpp Q8_0 pp34</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 99.1%"></div></div>
+      <span>981.2 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless fw 16t Mean</span>
-      <div class="bar-track"><div class="bar-fill" style="width: 86.8%"></div></div>
-      <span class="ok">120.8 tok/s</span>
+      <span>Nixless v1.0 Q8_0 pp34</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 15.7%"></div></div>
+      <span>155.6 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless AVX2 16t Mean</span>
-      <div class="bar-track"><div class="bar-fill" style="width: 81.5%"></div></div>
-      <span class="ok">113.4 tok/s</span>
+      <span>Nixless v1.1 Q4_K tg64</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 91.2%"></div></div>
+      <span class="ok">145.4 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>llama.cpp AVX-512 16t</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 81.4%"></div></div>
-      <span>113.3 tok/s</span>
+      <span>llama.cpp Q4_K tg64</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 100%"></div></div>
+      <span>159.4 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>llama.cpp AVX2 16t</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 74.4%"></div></div>
-      <span>103.5 tok/s</span>
+      <span>Nixless v1.0 Q4_K tg64</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 38.7%"></div></div>
+      <span>61.7 tok/s</span>
     </div>
-    <p class="sub" style="margin-top: 12px;">DRAM bandwidth ceiling via 1 GiB huge pages: <code>98.8 GB/s</code> on Nixless vs <code>87.0 GB/s</code> on Debian 13 + llama.cpp. Prefill (<code>pp34</code>) in Nixless v1 is intentionally token-by-token (<code>136.6 to 155.6 tok/s</code> vs <code>886.4 tok/s</code> batched GEMM in llama.cpp). Determinism: 10/10 byte-identical runs and identical 64 token IDs across 1, 4, 8, and 16 threads, AVX2 and AVX-512, and both boot paths.</p>
+    <div class="bar-row">
+      <span>Nixless v1.1 Llama-1B</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 83.9%"></div></div>
+      <span class="ok">81.2 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>llama.cpp Llama-1B</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 100%"></div></div>
+      <span>96.8 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>Nixless v1.0 Llama-1B</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 27.6%"></div></div>
+      <span>26.7 tok/s</span>
+    </div>
+    <p class="sub" style="margin-top: 12px;">DRAM bandwidth ceiling via 1 GiB huge pages: <code>98.8 GB/s</code> on Nixless vs <code>87.0 GB/s</code> on Debian 13 + llama.cpp. Q8_0 16t decode: <code>120.2 to 122.0 tok/s</code> mean (peak <code>139.2 tok/s</code>). Q4_K_M prefill (<code>pp34</code>): <code>933.2 tok/s</code> on Qwen3-0.6B (peak <code>978.8</code>) and <code>520.0 tok/s</code> on Llama-3.2-1B (peak <code>574.1</code>), strictly zero-copy over mapped GGUF weights. Boot-time <code>prefaultArena()</code> eliminated KVM NPT/THP cold-start stalls (<code>run 1</code> Q8_0 prefill jumped 38.5x from <code>24.9</code> to <code>959.3 tok/s</code>).</p>
   </section>
 
   <section>
@@ -323,30 +338,38 @@
         <tr><td><code>M5</code></td><td>Custom 256 KiB q35 BIOS ROM (<code>11.5 KiB .text</code>) from reset vector <code>0xFFFFFFF0</code> with PCIe bridge/BAR enumeration, <code>fw_cfg</code> DMA, ACPI table-loader, direct kernel handoff</td><td class="num ok">DONE</td></tr>
         <tr><td><code>M6</code></td><td>4-row vectorized SIMD kernels, AVX2 quantizer, 1 GiB huge pages, Dekker zero-IPI spin barrier, fused L1d SwiGLU, prefill LM-head skip, head-to-head KVM benchmark victory</td><td class="num ok">DONE</td></tr>
         <tr><td><code>M7</code></td><td>F16/Q4_K/Q6_K kernels, Qwen2 + Llama 3.x + SmolLM2 archs &amp; tokenizers, per-model chat templates, modern VirtIO 1.2 block loader, automated 4-mode Proxmox boot gate</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>v1.1.0</code></td><td>4-row vectorized Q4_K/Q6_K kernels (2.36x-3.04x decode speedup), register-blocked batched prefill GEMM (Q8_0 pp34 990.5 tok/s beating llama.cpp 981.2 tok/s), boot-time arena pre-faulting (38.5x cold TTFT fix), 33/33 host tests</td><td class="num ok">DONE</td></tr>
       </tbody>
     </table>
   </section>
 
-  <footer>Nixless v1.0 // Built from scratch in Zig 0.16.0 &amp; x86-64 assembly // 2026-12-10</footer>
+  <footer>Nixless v1.1.0 // Built from scratch in Zig 0.16.0 &amp; x86-64 assembly // 2026-12-10</footer>
 </div>
 
 <script type="application/json" id="nixless-v1-state">
 {
   "project": "nixless",
-  "version": "1.0",
+  "version": "1.1.0",
   "date": "2026-12-10",
-  "milestones_complete": ["M0", "M1", "M2", "M3", "M4a", "M4b", "M5", "M6", "M7"],
-  "host_tests_passed": 31,
-  "host_tests_total": 31,
+  "milestones_complete": ["M0", "M1", "M2", "M3", "M4a", "M4b", "M5", "M6", "M7", "v1.1"],
+  "host_tests_passed": 33,
+  "host_tests_total": 33,
   "fatal_tests_passed": 8,
   "panic_tests_passed": 8,
-  "benchmarks_qwen3_0_6b_q8_0_tg64": {
-    "nixless_avx512_16t_fw_mean": 120.8,
-    "nixless_avx512_16t_grub_mean": 122.0,
-    "nixless_avx512_16t_peak": 139.2,
-    "llamacpp_avx512_16t_mean": 113.3,
-    "nixless_avx2_16t_mean": 113.4,
-    "llamacpp_avx2_16t_mean": 103.5,
+  "benchmarks_v1_1_16t_avx512": {
+    "qwen3_0_6b_q8_0_pp34_mean": 990.5,
+    "qwen3_0_6b_q8_0_pp34_peak": 1006.5,
+    "llamacpp_qwen3_0_6b_q8_0_pp34": 981.2,
+    "qwen3_0_6b_q8_0_tg64_mean": 120.2,
+    "qwen3_0_6b_q8_0_tg64_peak_v1_0": 139.2,
+    "qwen3_0_6b_q4_k_m_tg64_mean": 145.4,
+    "qwen3_0_6b_q4_k_m_tg64_peak": 150.9,
+    "llamacpp_qwen3_0_6b_q4_k_m_tg64": 159.4,
+    "qwen3_0_6b_q4_k_m_pp34_mean": 933.2,
+    "llama_3_2_1b_q4_k_m_tg64_mean": 81.2,
+    "llama_3_2_1b_q4_k_m_tg64_peak": 85.2,
+    "llamacpp_llama_3_2_1b_q4_k_m_tg64": 96.8,
+    "llama_3_2_1b_q4_k_m_pp34_mean": 520.0,
     "nixless_dram_bw_gb_s": 98.8,
     "llamacpp_dram_bw_gb_s": 87.0
   },

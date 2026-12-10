@@ -619,6 +619,14 @@ simd_mem_read_sum_avx512:
     .long 0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0
 .Lq6_sc_perm:
     .long 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3
+.Lq4_p0:
+    .long 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1
+.Lq4_p1:
+    .long 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3
+.Lq4_p2:
+    .long 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5
+.Lq4_p3:
+    .long 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7
 
 .section .text
 
@@ -821,7 +829,62 @@ f16_matvec_rows_avx512:
 #   +4:  u8  scales[12]
 #   +16: u8  qs[128]
 
+# Helper macro for 4-row AVX2 Q4_K: computes dot (ymm) and min_sum (xmm) for one row.
+# Clobbers eax, r14d, r15d, ymm1..ymm5, [rsp+0..31]. Preserves xmm0, ymm14, ymm15, [rsp+32..47] (paired bsums).
+.macro q4k_avx2_row ptr, dot_ymm, min_xmm
+    prefetcht0 [\ptr + 288]
+    mov        eax, dword ptr [\ptr + 4]
+    mov        r14d, eax
+    and        r14d, 0x3F3F3F3F
+    vmovd      xmm1, r14d
+    shr        eax, 6
+    and        eax, 0x03030303
+    shl        eax, 4
+    mov        r15d, dword ptr [\ptr + 12]
+    mov        r14d, r15d
+    and        r14d, 0x0F0F0F0F
+    or         eax, r14d
+    vpinsrd    xmm1, xmm1, eax, 1
+    vpmovzxbd  ymm1, xmm1
+    vmovdqu    [rsp], ymm1
+
+    mov        eax, dword ptr [\ptr + 8]
+    mov        r14d, eax
+    and        r14d, 0x3F3F3F3F
+    vmovd      xmm2, r14d
+    shr        eax, 6
+    and        eax, 0x03030303
+    shl        eax, 4
+    shr        r15d, 4
+    and        r15d, 0x0F0F0F0F
+    or         eax, r15d
+    vpinsrd    xmm2, xmm2, eax, 1
+    vpmovzxbw  xmm2, xmm2
+    vpmaddwd   \min_xmm, xmm2, xmmword ptr [rsp + 32]
+
+    vpxor      \dot_ymm, \dot_ymm, \dot_ymm
+    .irp grp, 0, 1, 2, 3
+        vmovdqu    ymm1, [\ptr + 16 + \grp * 32]
+        vpand      ymm2, ymm1, ymm15
+        vpsrlw     ymm3, ymm1, 4
+        vpand      ymm3, ymm3, ymm15
+
+        vpmaddubsw ymm4, ymm2, [rsi + 32 + \grp * 64]
+        vpmaddwd   ymm4, ymm4, ymm14
+        vpbroadcastd ymm5, dword ptr [rsp + \grp * 8]
+        vpmulld    ymm4, ymm4, ymm5
+        vpaddd     \dot_ymm, \dot_ymm, ymm4
+
+        vpmaddubsw ymm4, ymm3, [rsi + 32 + \grp * 64 + 32]
+        vpmaddwd   ymm4, ymm4, ymm14
+        vpbroadcastd ymm5, dword ptr [rsp + \grp * 8 + 4]
+        vpmulld    ymm4, ymm4, ymm5
+        vpaddd     \dot_ymm, \dot_ymm, ymm4
+    .endr
+.endm
+
 # void q4k_matvec_rows_avx2(const u8 *w /*rdi*/, const ActBlockK *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
+# 4-row register-blocked AVX2 Q4_K matvec (0-ULP bit-identical to scalar reference).
 .global q4k_matvec_rows_avx2
 q4k_matvec_rows_avx2:
     test       rcx, rcx
@@ -830,7 +893,8 @@ q4k_matvec_rows_avx2:
     push       r12
     push       r13
     push       r14
-    sub        rsp, 32                   # [rsp+0..31] = 8 x i32 unpacked scales (aligned)
+    push       r15
+    sub        rsp, 48                   # [rsp+0..31] = 8 x i32 scales; [rsp+32..47] = 8 x i16 paired bsums
     mov        eax, 0x0F0F0F0F
     vmovd      xmm15, eax
     vpbroadcastd ymm15, xmm15            # 32 x 0x0F nibble mask
@@ -838,86 +902,102 @@ q4k_matvec_rows_avx2:
     vpsrlw     ymm14, ymm14, 15          # 16 x i16 ones
     mov        r10, rsi                  # x base
     mov        r11, rdx                  # nb
+    imul       r9, r11, 144              # row_bytes = nb * 144
 
+    cmp        rcx, 4
+    jb         .Lq4k_avx2_1check
+.Lq4k_avx2_4row:
+    lea        rbx, [rdi + r9]
+    lea        r12, [rbx + r9]
+    lea        r13, [r12 + r9]
+    vxorps     xmm0, xmm0, xmm0          # [r0, r1, r2, r3]
+    mov        rsi, r10
+    mov        rdx, r11
+.Lq4k_avx2_4blk:
+    test       rdx, rdx
+    jz         .Lq4k_avx2_4store
+    # Compute paired bsums once for all 4 rows
+    vmovdqu    ymm3, [rsi + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vmovdqu    [rsp + 32], xmm3
+
+    q4k_avx2_row rdi, ymm10, xmm6
+    q4k_avx2_row rbx, ymm11, xmm7
+    q4k_avx2_row r12, ymm12, xmm8
+    q4k_avx2_row r13, ymm13, xmm9
+
+    # Horizontal reduce 4 x ymm dots -> xmm10, 4 x xmm mins -> xmm6
+    vphaddd    ymm10, ymm10, ymm11
+    vphaddd    ymm12, ymm12, ymm13
+    vphaddd    ymm10, ymm10, ymm12
+    vextracti128 xmm11, ymm10, 1
+    vpaddd     xmm10, xmm10, xmm11
+    vcvtdq2ps  xmm10, xmm10
+
+    vphaddd    xmm6, xmm6, xmm7
+    vphaddd    xmm8, xmm8, xmm9
+    vphaddd    xmm6, xmm6, xmm8
+    vcvtdq2ps  xmm6, xmm6
+
+    # Batch-convert [d0, dm0, d1, dm1, d2, dm2, d3, dm3] in one vcvtph2ps
+    vmovd      xmm3, dword ptr [rdi]
+    vpinsrd    xmm3, xmm3, dword ptr [rbx], 1
+    vpinsrd    xmm3, xmm3, dword ptr [r12], 2
+    vpinsrd    xmm3, xmm3, dword ptr [r13], 3
+    vcvtph2ps  ymm3, xmm3
+    vextractf128 xmm4, ymm3, 1
+    vshufps    xmm5, xmm3, xmm4, 0x88    # [d0..d3]
+    vshufps    xmm4, xmm3, xmm4, 0xDD    # [dm0..dm3]
+    vbroadcastss xmm2, dword ptr [rsi]
+    vmulps     xmm4, xmm4, xmm2          # dmin * x.d
+    vfnmadd231ps xmm0, xmm6, xmm4        # acc -= (dmin * x.d) * min_sum
+    vmulps     xmm5, xmm5, xmm2          # d * x.d
+    vfmadd231ps xmm0, xmm10, xmm5        # acc += (d * x.d) * isum
+
+    add        rdi, 144
+    add        rbx, 144
+    add        r12, 144
+    add        r13, 144
+    add        rsi, 320
+    dec        rdx
+    jmp        .Lq4k_avx2_4blk
+.Lq4k_avx2_4store:
+    vmovups    [r8], xmm0
+    add        r8, 16
+    mov        rdi, r13
+    sub        rcx, 4
+    cmp        rcx, 4
+    jae        .Lq4k_avx2_4row
+
+.Lq4k_avx2_1check:
+    test       rcx, rcx
+    jz         .Lq4k_avx2_done
 .Lq4k_avx2_row:
-    vxorps     xmm0, xmm0, xmm0          # row accumulator
+    vxorps     xmm0, xmm0, xmm0
     mov        rsi, r10
     mov        rdx, r11
 .Lq4k_avx2_blk:
     test       rdx, rdx
     jz         .Lq4k_avx2_store
-    prefetcht0 [rdi + 288]
-
-    # Unpack 12-byte scales -> sc[0..7] at [rsp+0..31] (i32) and m[0..7] in r12/r13
-    mov        eax, dword ptr [rdi + 4]  # u0
-    mov        ebx, dword ptr [rdi + 8]  # u1
-    mov        r9d, dword ptr [rdi + 12] # u2
-    mov        r12d, eax
-    and        r12d, 0x3F3F3F3F          # sc_lo (sc[0..3])
-    mov        r13d, ebx
-    and        r13d, 0x3F3F3F3F          # m_lo  (m[0..3])
-    # sc_hi = (u2 & 0x0F0F0F0F) | (((u0 >> 6) & 0x03030303) << 4)
-    shr        eax, 6
-    and        eax, 0x03030303
-    shl        eax, 4
-    mov        r14d, r9d
-    and        r14d, 0x0F0F0F0F
-    or         eax, r14d                  # sc_hi (sc[4..7])
-    # m_hi = ((u2 >> 4) & 0x0F0F0F0F) | (((u1 >> 6) & 0x03030303) << 4)
-    shr        ebx, 6
-    and        ebx, 0x03030303
-    shl        ebx, 4
-    shr        r9d, 4
-    and        r9d, 0x0F0F0F0F
-    or         ebx, r9d                  # m_hi  (m[4..7])
-
-    # Store 8 x i32 scales at [rsp+0..31]
-    vmovd      xmm1, r12d
-    vpinsrd    xmm1, xmm1, eax, 1
-    vpmovzxbd  ymm1, xmm1
-    vmovdqu    [rsp], ymm1
-
-    # Min term: -dmin * x.d * sum_{j=0..7}(m[j] * (bsums[2j] + bsums[2j+1]))
-    vmovd      xmm2, r13d
-    vpinsrd    xmm2, xmm2, ebx, 1
-    vpmovzxbw  xmm2, xmm2                # 8 x i16 m[0..7]
-    vmovdqu    ymm3, [rsi + 288]         # 16 x i16 bsums
-    vphaddw    ymm3, ymm3, ymm3          # [b0+b1..b6+b7, ... | b8+b9..b14+b15, ...]
+    vmovdqu    ymm3, [rsi + 288]
+    vphaddw    ymm3, ymm3, ymm3
     vextracti128 xmm4, ymm3, 1
-    vpunpcklqdq xmm3, xmm3, xmm4         # 8 x i16 paired bsums
-    vpmaddwd   xmm2, xmm2, xmm3          # 4 x i32
-    vpshufd    xmm3, xmm2, 0x4E
-    vpaddd     xmm2, xmm2, xmm3
-    vpshufd    xmm3, xmm2, 0xB1
-    vpaddd     xmm2, xmm2, xmm3
-    vcvtdq2ps  xmm2, xmm2                # f32(min_sum)
-    movzx      eax, word ptr [rdi + 2]   # dmin f16
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vmovdqu    [rsp + 32], xmm3
+    q4k_avx2_row rdi, ymm10, xmm6
+
+    vpshufd    xmm3, xmm6, 0x4E
+    vpaddd     xmm6, xmm6, xmm3
+    vpshufd    xmm3, xmm6, 0xB1
+    vpaddd     xmm6, xmm6, xmm3
+    vcvtdq2ps  xmm6, xmm6
+    movzx      eax, word ptr [rdi + 2]
     vmovd      xmm3, eax
     vcvtph2ps  xmm3, xmm3
     vmulss     xmm3, xmm3, dword ptr [rsi]
-    vmulss     xmm2, xmm2, xmm3
-    vsubss     xmm0, xmm0, xmm2          # acc -= dmin * x.d * min_sum
-
-    # 4 groups of 64 weights (32 bytes packed nibbles each)
-    vpxor      ymm10, ymm10, ymm10       # integer super-block sum (8 x i32)
-    .irp grp, 0, 1, 2, 3
-        vmovdqu    ymm1, [rdi + 16 + \grp * 32]
-        vpand      ymm2, ymm1, ymm15     # low nibbles (unsigned 0..15)
-        vpsrlw     ymm3, ymm1, 4
-        vpand      ymm3, ymm3, ymm15     # high nibbles (unsigned 0..15)
-
-        vpmaddubsw ymm4, ymm2, [rsi + 32 + \grp * 64]
-        vpmaddwd   ymm4, ymm4, ymm14
-        vpbroadcastd ymm5, dword ptr [rsp + \grp * 8]
-        vpmulld    ymm4, ymm4, ymm5
-        vpaddd     ymm10, ymm10, ymm4
-
-        vpmaddubsw ymm4, ymm3, [rsi + 32 + \grp * 64 + 32]
-        vpmaddwd   ymm4, ymm4, ymm14
-        vpbroadcastd ymm5, dword ptr [rsp + \grp * 8 + 4]
-        vpmulld    ymm4, ymm4, ymm5
-        vpaddd     ymm10, ymm10, ymm4
-    .endr
+    vfnmadd231ss xmm0, xmm6, xmm3
 
     vextracti128 xmm4, ymm10, 1
     vpaddd     xmm10, xmm10, xmm4
@@ -926,7 +1006,7 @@ q4k_matvec_rows_avx2:
     vpshufd    xmm4, xmm10, 0xB1
     vpaddd     xmm10, xmm10, xmm4
     vcvtdq2ps  xmm10, xmm10
-    movzx      eax, word ptr [rdi]       # d f16
+    movzx      eax, word ptr [rdi]
     vmovd      xmm3, eax
     vcvtph2ps  xmm3, xmm3
     vmulss     xmm3, xmm3, dword ptr [rsi]
@@ -942,16 +1022,99 @@ q4k_matvec_rows_avx2:
     dec        rcx
     jnz        .Lq4k_avx2_row
 
+.Lq4k_avx2_done:
     vzeroupper
-    add        rsp, 32
+    add        rsp, 48
+    pop        r15
     pop        r14
     pop        r13
     pop        r12
     pop        rbx
 9:  ret
 
+# Helper macro for 4-row AVX-512 VNNI Q4_K (zero stack spills, preloaded x in zmm24..zmm27,
+# paired bsums in xmm28, scale permute indices in zmm20..zmm23, nibble mask in ymm15).
+.macro q4k_512_row ptr, dot_zmm, min_xmm
+    prefetcht0 [\ptr + 288]
+    mov        eax, dword ptr [\ptr + 4]
+    mov        r14d, eax
+    and        r14d, 0x3F3F3F3F
+    vmovd      xmm1, r14d
+    shr        eax, 6
+    and        eax, 0x03030303
+    shl        eax, 4
+    mov        r15d, dword ptr [\ptr + 12]
+    mov        r14d, r15d
+    and        r14d, 0x0F0F0F0F
+    or         eax, r14d
+    vpinsrd    xmm1, xmm1, eax, 1
+    vpmovzxbd  ymm1, xmm1                # zmm1[0..7] = 8 x i32 scales
+
+    mov        eax, dword ptr [\ptr + 8]
+    mov        r14d, eax
+    and        r14d, 0x3F3F3F3F
+    vmovd      xmm2, r14d
+    shr        eax, 6
+    and        eax, 0x03030303
+    shl        eax, 4
+    shr        r15d, 4
+    and        r15d, 0x0F0F0F0F
+    or         eax, r15d
+    vpinsrd    xmm2, xmm2, eax, 1
+    vpmovzxbw  xmm2, xmm2
+    vpmaddwd   \min_xmm, xmm2, xmm28     # 4 x i32 min partial sums
+
+    # Group 0 (elems 0..63)
+    vmovdqu      ymm2, [\ptr + 16]
+    vpand        ymm3, ymm2, ymm15
+    vpsrlw       ymm4, ymm2, 4
+    vpand        ymm4, ymm4, ymm15
+    vinserti64x4 zmm3, zmm3, ymm4, 1
+    vpxord       zmm4, zmm4, zmm4
+    vpdpbusd     zmm4, zmm3, zmm24
+    vpermd       zmm5, zmm20, zmm1
+    vpmulld      \dot_zmm, zmm4, zmm5
+
+    # Group 1 (elems 64..127)
+    vmovdqu      ymm2, [\ptr + 48]
+    vpand        ymm3, ymm2, ymm15
+    vpsrlw       ymm4, ymm2, 4
+    vpand        ymm4, ymm4, ymm15
+    vinserti64x4 zmm3, zmm3, ymm4, 1
+    vpxord       zmm4, zmm4, zmm4
+    vpdpbusd     zmm4, zmm3, zmm25
+    vpermd       zmm5, zmm21, zmm1
+    vpmulld      zmm4, zmm4, zmm5
+    vpaddd       \dot_zmm, \dot_zmm, zmm4
+
+    # Group 2 (elems 128..191)
+    vmovdqu      ymm2, [\ptr + 80]
+    vpand        ymm3, ymm2, ymm15
+    vpsrlw       ymm4, ymm2, 4
+    vpand        ymm4, ymm4, ymm15
+    vinserti64x4 zmm3, zmm3, ymm4, 1
+    vpxord       zmm4, zmm4, zmm4
+    vpdpbusd     zmm4, zmm3, zmm26
+    vpermd       zmm5, zmm22, zmm1
+    vpmulld      zmm4, zmm4, zmm5
+    vpaddd       \dot_zmm, \dot_zmm, zmm4
+
+    # Group 3 (elems 192..255)
+    vmovdqu      ymm2, [\ptr + 112]
+    vpand        ymm3, ymm2, ymm15
+    vpsrlw       ymm4, ymm2, 4
+    vpand        ymm4, ymm4, ymm15
+    vinserti64x4 zmm3, zmm3, ymm4, 1
+    vpxord       zmm4, zmm4, zmm4
+    vpdpbusd     zmm4, zmm3, zmm27
+    vpermd       zmm5, zmm23, zmm1
+    vpmulld      zmm4, zmm4, zmm5
+    vpaddd       \dot_zmm, \dot_zmm, zmm4
+.endm
+
 # void q4k_matvec_rows_avx512vnni(const u8 *w /*rdi*/, const ActBlockK *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
-# 512-bit AVX-512 VNNI Q4_K matvec: unsigned 4-bit nibbles feed vpdpbusd directly (zero bias flip).
+# 4-row register-blocked 512-bit AVX-512 VNNI Q4_K matvec (zero stack spills, 4x activation reuse,
+# single-instruction vpermd scale broadcast, 8-lane batch vcvtph2ps, 0-ULP scalar parity).
 .global q4k_matvec_rows_avx512vnni
 q4k_matvec_rows_avx512vnni:
     test       rcx, rcx
@@ -960,12 +1123,101 @@ q4k_matvec_rows_avx512vnni:
     push       r12
     push       r13
     push       r14
-    sub        rsp, 32
+    push       r15
     mov        eax, 0x0F0F0F0F
     vpbroadcastd ymm15, eax
+    vmovdqu32  zmm20, [rip + .Lq4_p0]
+    vmovdqu32  zmm21, [rip + .Lq4_p1]
+    vmovdqu32  zmm22, [rip + .Lq4_p2]
+    vmovdqu32  zmm23, [rip + .Lq4_p3]
     mov        r10, rsi
     mov        r11, rdx
+    imul       r9, r11, 144
 
+    cmp        rcx, 4
+    jb         .Lq4k_512_1check
+.Lq4k_512_4row:
+    lea        rbx, [rdi + r9]
+    lea        r12, [rbx + r9]
+    lea        r13, [r12 + r9]
+    vxorps     xmm0, xmm0, xmm0
+    mov        rsi, r10
+    mov        rdx, r11
+.Lq4k_512_4blk:
+    test       rdx, rdx
+    jz         .Lq4k_512_4store
+
+    # Preload full 256-byte activation block + paired bsums + d ONCE across all 4 rows
+    vmovdqu32  zmm24, [rsi + 32]
+    vmovdqu32  zmm25, [rsi + 96]
+    vmovdqu32  zmm26, [rsi + 160]
+    vmovdqu32  zmm27, [rsi + 224]
+    vmovdqu    ymm3, [rsi + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vmovdqa32  xmm28, xmm3
+    vbroadcastss xmm29, dword ptr [rsi]
+
+    q4k_512_row rdi, zmm10, xmm6
+    q4k_512_row rbx, zmm11, xmm7
+    q4k_512_row r12, zmm12, xmm8
+    q4k_512_row r13, zmm13, xmm9
+
+    # Fold 4 x zmm -> 4 x ymm -> xmm10 = [dot0..dot3]
+    vextracti64x4 ymm1, zmm10, 1
+    vpaddd     ymm10, ymm10, ymm1
+    vextracti64x4 ymm1, zmm11, 1
+    vpaddd     ymm11, ymm11, ymm1
+    vextracti64x4 ymm1, zmm12, 1
+    vpaddd     ymm12, ymm12, ymm1
+    vextracti64x4 ymm1, zmm13, 1
+    vpaddd     ymm13, ymm13, ymm1
+    vphaddd    ymm10, ymm10, ymm11
+    vphaddd    ymm12, ymm12, ymm13
+    vphaddd    ymm10, ymm10, ymm12
+    vextracti128 xmm11, ymm10, 1
+    vpaddd     xmm10, xmm10, xmm11
+    vcvtdq2ps  xmm10, xmm10
+
+    # Reduce 4 x xmm min sums -> xmm6 = [min0..min3]
+    vphaddd    xmm6, xmm6, xmm7
+    vphaddd    xmm8, xmm8, xmm9
+    vphaddd    xmm6, xmm6, xmm8
+    vcvtdq2ps  xmm6, xmm6
+
+    # Batch-convert all 8 f16 scales (d0,dm0..d3,dm3) in one vcvtph2ps
+    vmovd      xmm3, dword ptr [rdi]
+    vpinsrd    xmm3, xmm3, dword ptr [rbx], 1
+    vpinsrd    xmm3, xmm3, dword ptr [r12], 2
+    vpinsrd    xmm3, xmm3, dword ptr [r13], 3
+    vcvtph2ps  ymm3, xmm3
+    vextractf128 xmm4, ymm3, 1
+    vshufps    xmm5, xmm3, xmm4, 0x88    # [d0..d3]
+    vshufps    xmm4, xmm3, xmm4, 0xDD    # [dm0..dm3]
+    vmulps     xmm4, xmm4, xmm29         # dmin * x.d
+    vfnmadd231ps xmm0, xmm6, xmm4
+    vmulps     xmm5, xmm5, xmm29         # d * x.d
+    vfmadd231ps xmm0, xmm10, xmm5
+
+    add        rdi, 144
+    add        rbx, 144
+    add        r12, 144
+    add        r13, 144
+    add        rsi, 320
+    dec        rdx
+    jmp        .Lq4k_512_4blk
+.Lq4k_512_4store:
+    vmovups    [r8], xmm0
+    add        r8, 16
+    mov        rdi, r13
+    sub        rcx, 4
+    cmp        rcx, 4
+    jae        .Lq4k_512_4row
+
+.Lq4k_512_1check:
+    test       rcx, rcx
+    jz         .Lq4k_512_done
 .Lq4k_512_row:
     vxorps     xmm0, xmm0, xmm0
     mov        rsi, r10
@@ -973,71 +1225,28 @@ q4k_matvec_rows_avx512vnni:
 .Lq4k_512_blk:
     test       rdx, rdx
     jz         .Lq4k_512_store
-    prefetcht0 [rdi + 288]
-
-    # Unpack 12-byte scales -> sc[0..7] at [rsp+0..31] (i32) and m[0..7]
-    mov        eax, dword ptr [rdi + 4]
-    mov        ebx, dword ptr [rdi + 8]
-    mov        r9d, dword ptr [rdi + 12]
-    mov        r12d, eax
-    and        r12d, 0x3F3F3F3F
-    mov        r13d, ebx
-    and        r13d, 0x3F3F3F3F
-    shr        eax, 6
-    and        eax, 0x03030303
-    shl        eax, 4
-    mov        r14d, r9d
-    and        r14d, 0x0F0F0F0F
-    or         eax, r14d
-    shr        ebx, 6
-    and        ebx, 0x03030303
-    shl        ebx, 4
-    shr        r9d, 4
-    and        r9d, 0x0F0F0F0F
-    or         ebx, r9d
-
-    vmovd      xmm1, r12d
-    vpinsrd    xmm1, xmm1, eax, 1
-    vpmovzxbd  ymm1, xmm1
-    vmovdqu    [rsp], ymm1
-
-    # Min term
-    vmovd      xmm2, r13d
-    vpinsrd    xmm2, xmm2, ebx, 1
-    vpmovzxbw  xmm2, xmm2
+    vmovdqu32  zmm24, [rsi + 32]
+    vmovdqu32  zmm25, [rsi + 96]
+    vmovdqu32  zmm26, [rsi + 160]
+    vmovdqu32  zmm27, [rsi + 224]
     vmovdqu    ymm3, [rsi + 288]
     vphaddw    ymm3, ymm3, ymm3
     vextracti128 xmm4, ymm3, 1
     vpunpcklqdq xmm3, xmm3, xmm4
-    vpmaddwd   xmm2, xmm2, xmm3
-    vpshufd    xmm3, xmm2, 0x4E
-    vpaddd     xmm2, xmm2, xmm3
-    vpshufd    xmm3, xmm2, 0xB1
-    vpaddd     xmm2, xmm2, xmm3
-    vcvtdq2ps  xmm2, xmm2
+    vmovdqa32  xmm28, xmm3
+
+    q4k_512_row rdi, zmm10, xmm6
+
+    vpshufd    xmm3, xmm6, 0x4E
+    vpaddd     xmm6, xmm6, xmm3
+    vpshufd    xmm3, xmm6, 0xB1
+    vpaddd     xmm6, xmm6, xmm3
+    vcvtdq2ps  xmm6, xmm6
     movzx      eax, word ptr [rdi + 2]
     vmovd      xmm3, eax
     vcvtph2ps  xmm3, xmm3
     vmulss     xmm3, xmm3, dword ptr [rsi]
-    vmulss     xmm2, xmm2, xmm3
-    vsubss     xmm0, xmm0, xmm2
-
-    # 4 x 512-bit vpdpbusd (64 weights per instruction)
-    vpxord     zmm10, zmm10, zmm10
-    .irp grp, 0, 1, 2, 3
-        vmovdqu      ymm1, [rdi + 16 + \grp * 32]
-        vpand        ymm2, ymm1, ymm15
-        vpsrlw       ymm3, ymm1, 4
-        vpand        ymm3, ymm3, ymm15
-        vinserti64x4 zmm2, zmm2, ymm3, 1
-        vpxord       zmm4, zmm4, zmm4
-        vpdpbusd     zmm4, zmm2, [rsi + 32 + \grp * 64]
-        vpbroadcastd ymm5, dword ptr [rsp + \grp * 8]
-        vpbroadcastd ymm6, dword ptr [rsp + \grp * 8 + 4]
-        vinserti64x4 zmm5, zmm5, ymm6, 1
-        vpmulld      zmm4, zmm4, zmm5
-        vpaddd       zmm10, zmm10, zmm4
-    .endr
+    vfnmadd231ss xmm0, xmm6, xmm3
 
     vextracti64x4 ymm4, zmm10, 1
     vpaddd     ymm10, ymm10, ymm4
@@ -1064,8 +1273,9 @@ q4k_matvec_rows_avx512vnni:
     dec        rcx
     jnz        .Lq4k_512_row
 
+.Lq4k_512_done:
     vzeroupper
-    add        rsp, 32
+    pop        r15
     pop        r14
     pop        r13
     pop        r12
@@ -1078,11 +1288,102 @@ q4k_matvec_rows_avx512vnni:
 #   +192: i8  scales[16]
 #   +208: f16 d
 
+# Helper macro for AVX2 Q6_K row: computes 8 x i32 partial sums (including -32*sc*bsums) into \acc_ymm.
+# Clobbers eax, ymm1..ymm7. Preserves xmm0, ymm11..ymm15, \acc_ymm.
+.macro q6k_avx2_row ptr, acc_ymm
+    prefetcht0 [\ptr + 420]
+    vpmovsxbw  ymm1, xmmword ptr [\ptr + 192]
+    vpmaddwd   ymm1, ymm1, ymmword ptr [rsi + 288]
+    vpslld     ymm1, ymm1, 5
+    vpxor      \acc_ymm, \acc_ymm, \acc_ymm
+    vpsubd     \acc_ymm, \acc_ymm, ymm1
+
+    .irp half, 0, 1
+        vmovdqu    ymm1, [\ptr + \half * 64]
+        vmovdqu    ymm2, [\ptr + \half * 64 + 32]
+        vmovdqu    ymm3, [\ptr + 128 + \half * 32]
+
+        # u1 (elems 0..31, scales [0,1])
+        vpand      ymm4, ymm1, ymm15
+        vpand      ymm5, ymm3, ymm14
+        vpsllw     ymm5, ymm5, 4
+        vpor       ymm4, ymm4, ymm5
+        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 0]
+        vpmaddwd   ymm6, ymm6, ymm11
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 0]
+        vmovd      xmm7, eax
+        vpbroadcastd xmm7, xmm7
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 1]
+        vmovd      xmm4, eax
+        vpbroadcastd xmm4, xmm4
+        vinserti128 ymm7, ymm7, xmm4, 1
+        vpmulld    ymm6, ymm6, ymm7
+        vpaddd     \acc_ymm, \acc_ymm, ymm6
+
+        # u2 (elems 32..63, scales [2,3])
+        vpand      ymm4, ymm2, ymm15
+        vpand      ymm5, ymm3, ymm13
+        vpsllw     ymm5, ymm5, 2
+        vpor       ymm4, ymm4, ymm5
+        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 32]
+        vpmaddwd   ymm6, ymm6, ymm11
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 2]
+        vmovd      xmm7, eax
+        vpbroadcastd xmm7, xmm7
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 3]
+        vmovd      xmm4, eax
+        vpbroadcastd xmm4, xmm4
+        vinserti128 ymm7, ymm7, xmm4, 1
+        vpmulld    ymm6, ymm6, ymm7
+        vpaddd     \acc_ymm, \acc_ymm, ymm6
+
+        # u3 (elems 64..95, scales [4,5])
+        vpsrlw     ymm4, ymm1, 4
+        vpand      ymm4, ymm4, ymm15
+        vpand      ymm5, ymm3, ymm12
+        vpor       ymm4, ymm4, ymm5
+        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 64]
+        vpmaddwd   ymm6, ymm6, ymm11
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 4]
+        vmovd      xmm7, eax
+        vpbroadcastd xmm7, xmm7
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 5]
+        vmovd      xmm4, eax
+        vpbroadcastd xmm4, xmm4
+        vinserti128 ymm7, ymm7, xmm4, 1
+        vpmulld    ymm6, ymm6, ymm7
+        vpaddd     \acc_ymm, \acc_ymm, ymm6
+
+        # u4 (elems 96..127, scales [6,7])
+        vpsrlw     ymm4, ymm2, 4
+        vpand      ymm4, ymm4, ymm15
+        vpsrlw     ymm5, ymm3, 2
+        vpand      ymm5, ymm5, ymm12
+        vpor       ymm4, ymm4, ymm5
+        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 96]
+        vpmaddwd   ymm6, ymm6, ymm11
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 6]
+        vmovd      xmm7, eax
+        vpbroadcastd xmm7, xmm7
+        movsx      eax, byte ptr [\ptr + 192 + \half * 8 + 7]
+        vmovd      xmm4, eax
+        vpbroadcastd xmm4, xmm4
+        vinserti128 ymm7, ymm7, xmm4, 1
+        vpmulld    ymm6, ymm6, ymm7
+        vpaddd     \acc_ymm, \acc_ymm, ymm6
+    .endr
+.endm
+
 # void q6k_matvec_rows_avx2(const u8 *w /*rdi*/, const ActBlockK *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
+# 4-row AVX2 Q6_K matvec (0-ULP bit-identical to scalar reference).
 .global q6k_matvec_rows_avx2
 q6k_matvec_rows_avx2:
     test       rcx, rcx
     jz         9f
+    push       rbx
+    push       r12
+    push       r13
+    sub        rsp, 32                   # spill ymm8..ymm9 slot for 4-row reduce (only need 1 temp)
     mov        eax, 0x0F0F0F0F
     vmovd      xmm15, eax
     vpbroadcastd ymm15, xmm15            # 0x0F
@@ -1099,7 +1400,62 @@ q6k_matvec_rows_avx2:
     vpsrlw     ymm11, ymm11, 15          # 16 x i16 ones
     mov        r10, rsi
     mov        r11, rdx
+    imul       r9, r11, 210
 
+    cmp        rcx, 4
+    jb         .Lq6k_avx2_1check
+.Lq6k_avx2_4row:
+    lea        rbx, [rdi + r9]
+    lea        r12, [rbx + r9]
+    lea        r13, [r12 + r9]
+    vxorps     xmm0, xmm0, xmm0
+    mov        rsi, r10
+    mov        rdx, r11
+.Lq6k_avx2_4blk:
+    test       rdx, rdx
+    jz         .Lq6k_avx2_4store
+
+    q6k_avx2_row rdi, ymm8
+    q6k_avx2_row rbx, ymm9
+    vphaddd    ymm8, ymm8, ymm9
+    vmovdqu    [rsp], ymm8               # save paired [r0, r1]
+    q6k_avx2_row r12, ymm9
+    q6k_avx2_row r13, ymm10
+    vphaddd    ymm9, ymm9, ymm10
+    vmovdqu    ymm8, [rsp]
+    vphaddd    ymm8, ymm8, ymm9
+    vextracti128 xmm9, ymm8, 1
+    vpaddd     xmm8, xmm8, xmm9
+    vcvtdq2ps  xmm8, xmm8
+
+    movzx      eax, word ptr [rdi + 208]
+    vmovd      xmm1, eax
+    vpinsrw    xmm1, xmm1, word ptr [rbx + 208], 1
+    vpinsrw    xmm1, xmm1, word ptr [r12 + 208], 2
+    vpinsrw    xmm1, xmm1, word ptr [r13 + 208], 3
+    vcvtph2ps  xmm1, xmm1
+    vbroadcastss xmm2, dword ptr [rsi]
+    vmulps     xmm1, xmm1, xmm2
+    vfmadd231ps xmm0, xmm8, xmm1
+
+    add        rdi, 210
+    add        rbx, 210
+    add        r12, 210
+    add        r13, 210
+    add        rsi, 320
+    dec        rdx
+    jmp        .Lq6k_avx2_4blk
+.Lq6k_avx2_4store:
+    vmovups    [r8], xmm0
+    add        r8, 16
+    mov        rdi, r13
+    sub        rcx, 4
+    cmp        rcx, 4
+    jae        .Lq6k_avx2_4row
+
+.Lq6k_avx2_1check:
+    test       rcx, rcx
+    jz         .Lq6k_avx2_done
 .Lq6k_avx2_row:
     vxorps     xmm0, xmm0, xmm0
     mov        rsi, r10
@@ -1107,194 +1463,7 @@ q6k_matvec_rows_avx2:
 .Lq6k_avx2_blk:
     test       rdx, rdx
     jz         .Lq6k_avx2_store
-    prefetcht0 [rdi + 420]
-
-    # Pre-subtract 32 * sum_{k=0..15} sc[k] * bsums[k] into ymm10
-    vpmovsxbw  ymm9, xmmword ptr [rdi + 192]
-    vpmaddwd   ymm9, ymm9, ymmword ptr [rsi + 288]
-    vpslld     ymm9, ymm9, 5
-    vpxor      ymm10, ymm10, ymm10
-    vpsubd     ymm10, ymm10, ymm9        # ymm10 = -32 * sc * bsums
-
-    # Two 128-element halves (half = 0, 1)
-    .irp half, 0, 1
-        vmovdqu    ymm1, [rdi + \half * 64]          # ql_lo (32B)
-        vmovdqu    ymm2, [rdi + \half * 64 + 32]     # ql_hi (32B)
-        vmovdqu    ymm3, [rdi + 128 + \half * 32]    # qh    (32B)
-
-        # u1 = (ql_lo & 0x0F) | ((qh & 0x03) << 4) -> elems 0..31, scales [0,1]
-        vpand      ymm4, ymm1, ymm15
-        vpand      ymm5, ymm3, ymm14
-        vpsllw     ymm5, ymm5, 4
-        vpor       ymm4, ymm4, ymm5
-        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 0]
-        vpmaddwd   ymm6, ymm6, ymm11
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 0]
-        vmovd      xmm7, eax
-        vpbroadcastd xmm7, xmm7
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 1]
-        vmovd      xmm8, eax
-        vpbroadcastd xmm8, xmm8
-        vinserti128 ymm7, ymm7, xmm8, 1
-        vpmulld    ymm6, ymm6, ymm7
-        vpaddd     ymm10, ymm10, ymm6
-
-        # u2 = (ql_hi & 0x0F) | ((qh & 0x0C) << 2) -> elems 32..63, scales [2,3]
-        vpand      ymm4, ymm2, ymm15
-        vpand      ymm5, ymm3, ymm13
-        vpsllw     ymm5, ymm5, 2
-        vpor       ymm4, ymm4, ymm5
-        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 32]
-        vpmaddwd   ymm6, ymm6, ymm11
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 2]
-        vmovd      xmm7, eax
-        vpbroadcastd xmm7, xmm7
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 3]
-        vmovd      xmm8, eax
-        vpbroadcastd xmm8, xmm8
-        vinserti128 ymm7, ymm7, xmm8, 1
-        vpmulld    ymm6, ymm6, ymm7
-        vpaddd     ymm10, ymm10, ymm6
-
-        # u3 = ((ql_lo >> 4) & 0x0F) | (qh & 0x30) -> elems 64..95, scales [4,5]
-        vpsrlw     ymm4, ymm1, 4
-        vpand      ymm4, ymm4, ymm15
-        vpand      ymm5, ymm3, ymm12
-        vpor       ymm4, ymm4, ymm5
-        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 64]
-        vpmaddwd   ymm6, ymm6, ymm11
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 4]
-        vmovd      xmm7, eax
-        vpbroadcastd xmm7, xmm7
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 5]
-        vmovd      xmm8, eax
-        vpbroadcastd xmm8, xmm8
-        vinserti128 ymm7, ymm7, xmm8, 1
-        vpmulld    ymm6, ymm6, ymm7
-        vpaddd     ymm10, ymm10, ymm6
-
-        # u4 = ((ql_hi >> 4) & 0x0F) | ((qh >> 2) & 0x30) -> elems 96..127, scales [6,7]
-        vpsrlw     ymm4, ymm2, 4
-        vpand      ymm4, ymm4, ymm15
-        vpsrlw     ymm5, ymm3, 2
-        vpand      ymm5, ymm5, ymm12
-        vpor       ymm4, ymm4, ymm5
-        vpmaddubsw ymm6, ymm4, [rsi + 32 + \half * 128 + 96]
-        vpmaddwd   ymm6, ymm6, ymm11
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 6]
-        vmovd      xmm7, eax
-        vpbroadcastd xmm7, xmm7
-        movsx      eax, byte ptr [rdi + 192 + \half * 8 + 7]
-        vmovd      xmm8, eax
-        vpbroadcastd xmm8, xmm8
-        vinserti128 ymm7, ymm7, xmm8, 1
-        vpmulld    ymm6, ymm6, ymm7
-        vpaddd     ymm10, ymm10, ymm6
-    .endr
-
-    vextracti128 xmm4, ymm10, 1
-    vpaddd     xmm10, xmm10, xmm4
-    vpshufd    xmm4, xmm10, 0x4E
-    vpaddd     xmm10, xmm10, xmm4
-    vpshufd    xmm4, xmm10, 0xB1
-    vpaddd     xmm10, xmm10, xmm4
-    vcvtdq2ps  xmm10, xmm10
-    movzx      eax, word ptr [rdi + 208] # d f16
-    vmovd      xmm3, eax
-    vcvtph2ps  xmm3, xmm3
-    vmulss     xmm3, xmm3, dword ptr [rsi]
-    vfmadd231ss xmm0, xmm10, xmm3
-
-    add        rdi, 210
-    add        rsi, 320
-    dec        rdx
-    jmp        .Lq6k_avx2_blk
-.Lq6k_avx2_store:
-    vmovss     dword ptr [r8], xmm0
-    add        r8, 4
-    dec        rcx
-    jnz        .Lq6k_avx2_row
-
-    vzeroupper
-9:  ret
-
-# void q6k_matvec_rows_avx512vnni(const u8 *w /*rdi*/, const ActBlockK *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
-# 512-bit AVX-512 VNNI Q6_K matvec: 4 x vpdpbusd per 256-element super-block.
-.global q6k_matvec_rows_avx512vnni
-q6k_matvec_rows_avx512vnni:
-    test       rcx, rcx
-    jz         9f
-    mov        eax, 0x0F0F0F0F
-    vpbroadcastd ymm15, eax
-    mov        eax, 0x03030303
-    vpbroadcastd ymm14, eax
-    mov        eax, 0x0C0C0C0C
-    vpbroadcastd ymm13, eax
-    mov        eax, 0x30303030
-    vpbroadcastd ymm12, eax
-    vmovdqu32  zmm11, [rip + .Lq6_sc_perm]
-    mov        r10, rsi
-    mov        r11, rdx
-
-.Lq6k_512_row:
-    vxorps     xmm0, xmm0, xmm0
-    mov        rsi, r10
-    mov        rdx, r11
-.Lq6k_512_blk:
-    test       rdx, rdx
-    jz         .Lq6k_512_store
-    prefetcht0 [rdi + 420]
-
-    vpxord     zmm10, zmm10, zmm10
-    .irp half, 0, 1
-        vmovdqu      ymm1, [rdi + \half * 64]        # ql_lo
-        vmovdqu      ymm2, [rdi + \half * 64 + 32]   # ql_hi
-        vmovdqu      ymm3, [rdi + 128 + \half * 32]  # qh
-
-        # Pack [u1 | u2] into zmm4 -> vpdpbusd against x[0..63], scales [0..3]
-        vpand        ymm4, ymm1, ymm15
-        vpand        ymm5, ymm3, ymm14
-        vpsllw       ymm5, ymm5, 4
-        vpor         ymm4, ymm4, ymm5
-        vpand        ymm6, ymm2, ymm15
-        vpand        ymm7, ymm3, ymm13
-        vpsllw       ymm7, ymm7, 2
-        vpor         ymm6, ymm6, ymm7
-        vinserti64x4 zmm4, zmm4, ymm6, 1
-        vpxord       zmm8, zmm8, zmm8
-        vpdpbusd     zmm8, zmm4, [rsi + 32 + \half * 128 + 0]
-        vpmovsxbd    xmm9, dword ptr [rdi + 192 + \half * 8 + 0]
-        vpermd       zmm9, zmm11, zmm9
-        vpmulld      zmm8, zmm8, zmm9
-        vpaddd       zmm10, zmm10, zmm8
-
-        # Pack [u3 | u4] into zmm4 -> vpdpbusd against x[64..127], scales [4..7]
-        vpsrlw       ymm4, ymm1, 4
-        vpand        ymm4, ymm4, ymm15
-        vpand        ymm5, ymm3, ymm12
-        vpor         ymm4, ymm4, ymm5
-        vpsrlw       ymm6, ymm2, 4
-        vpand        ymm6, ymm6, ymm15
-        vpsrlw       ymm7, ymm3, 2
-        vpand        ymm7, ymm7, ymm12
-        vpor         ymm6, ymm6, ymm7
-        vinserti64x4 zmm4, zmm4, ymm6, 1
-        vpxord       zmm8, zmm8, zmm8
-        vpdpbusd     zmm8, zmm4, [rsi + 32 + \half * 128 + 64]
-        vpmovsxbd    xmm9, dword ptr [rdi + 192 + \half * 8 + 4]
-        vpermd       zmm9, zmm11, zmm9
-        vpmulld      zmm8, zmm8, zmm9
-        vpaddd       zmm10, zmm10, zmm8
-    .endr
-
-    # Fold zmm10 -> ymm10 and subtract 32 * sum(sc * bsums)
-    vextracti64x4 ymm4, zmm10, 1
-    vpaddd     ymm10, ymm10, ymm4
-    vpmovsxbw  ymm9, xmmword ptr [rdi + 192]
-    vpmaddwd   ymm9, ymm9, ymmword ptr [rsi + 288]
-    vpslld     ymm9, ymm9, 5
-    vpsubd     ymm10, ymm10, ymm9
-
+    q6k_avx2_row rdi, ymm10
     vextracti128 xmm4, ymm10, 1
     vpaddd     xmm10, xmm10, xmm4
     vpshufd    xmm4, xmm10, 0x4E
@@ -1311,6 +1480,225 @@ q6k_matvec_rows_avx512vnni:
     add        rdi, 210
     add        rsi, 320
     dec        rdx
+    jmp        .Lq6k_avx2_blk
+.Lq6k_avx2_store:
+    vmovss     dword ptr [r8], xmm0
+    add        r8, 4
+    dec        rcx
+    jnz        .Lq6k_avx2_row
+
+.Lq6k_avx2_done:
+    vzeroupper
+    add        rsp, 32
+    pop        r13
+    pop        r12
+    pop        rbx
+9:  ret
+
+# Helper macro for 4-row AVX-512 VNNI Q6_K (zero stack spills, preloaded x in zmm24..zmm27,
+# bsums in ymm28, scale permute in zmm20, bit masks in ymm12..ymm15).
+# Outputs folded 8 x i32 (with -32*sc*bsums subtracted) into \acc_ymm (ymm8..ymm11).
+.macro q6k_512_row ptr, acc_ymm
+    prefetcht0 [\ptr + 420]
+
+    # Half 0, elems 0..63 (u1 | u2)
+    vmovdqu      ymm1, [\ptr + 0]
+    vmovdqu      ymm2, [\ptr + 32]
+    vmovdqu      ymm3, [\ptr + 128]
+    vpand        ymm4, ymm1, ymm15
+    vpand        ymm5, ymm3, ymm14
+    vpsllw       ymm5, ymm5, 4
+    vpor         ymm4, ymm4, ymm5
+    vpand        ymm6, ymm2, ymm15
+    vpand        ymm7, ymm3, ymm13
+    vpsllw       ymm7, ymm7, 2
+    vpor         ymm6, ymm6, ymm7
+    vinserti64x4 zmm4, zmm4, ymm6, 1
+    vpxord       zmm6, zmm6, zmm6
+    vpdpbusd     zmm6, zmm4, zmm24
+    vpmovsxbd    xmm7, dword ptr [\ptr + 192]
+    vpermd       zmm7, zmm20, zmm7
+    vpmulld      zmm21, zmm6, zmm7
+
+    # Half 0, elems 64..127 (u3 | u4)
+    vpsrlw       ymm4, ymm1, 4
+    vpand        ymm4, ymm4, ymm15
+    vpand        ymm5, ymm3, ymm12
+    vpor         ymm4, ymm4, ymm5
+    vpsrlw       ymm6, ymm2, 4
+    vpand        ymm6, ymm6, ymm15
+    vpsrlw       ymm7, ymm3, 2
+    vpand        ymm7, ymm7, ymm12
+    vpor         ymm6, ymm6, ymm7
+    vinserti64x4 zmm4, zmm4, ymm6, 1
+    vpxord       zmm6, zmm6, zmm6
+    vpdpbusd     zmm6, zmm4, zmm25
+    vpmovsxbd    xmm7, dword ptr [\ptr + 196]
+    vpermd       zmm7, zmm20, zmm7
+    vpmulld      zmm6, zmm6, zmm7
+    vpaddd       zmm21, zmm21, zmm6
+
+    # Half 1, elems 128..191 (u1 | u2)
+    vmovdqu      ymm1, [\ptr + 64]
+    vmovdqu      ymm2, [\ptr + 96]
+    vmovdqu      ymm3, [\ptr + 160]
+    vpand        ymm4, ymm1, ymm15
+    vpand        ymm5, ymm3, ymm14
+    vpsllw       ymm5, ymm5, 4
+    vpor         ymm4, ymm4, ymm5
+    vpand        ymm6, ymm2, ymm15
+    vpand        ymm7, ymm3, ymm13
+    vpsllw       ymm7, ymm7, 2
+    vpor         ymm6, ymm6, ymm7
+    vinserti64x4 zmm4, zmm4, ymm6, 1
+    vpxord       zmm6, zmm6, zmm6
+    vpdpbusd     zmm6, zmm4, zmm26
+    vpmovsxbd    xmm7, dword ptr [\ptr + 200]
+    vpermd       zmm7, zmm20, zmm7
+    vpmulld      zmm6, zmm6, zmm7
+    vpaddd       zmm21, zmm21, zmm6
+
+    # Half 1, elems 192..255 (u3 | u4)
+    vpsrlw       ymm4, ymm1, 4
+    vpand        ymm4, ymm4, ymm15
+    vpand        ymm5, ymm3, ymm12
+    vpor         ymm4, ymm4, ymm5
+    vpsrlw       ymm6, ymm2, 4
+    vpand        ymm6, ymm6, ymm15
+    vpsrlw       ymm7, ymm3, 2
+    vpand        ymm7, ymm7, ymm12
+    vpor         ymm6, ymm6, ymm7
+    vinserti64x4 zmm4, zmm4, ymm6, 1
+    vpxord       zmm6, zmm6, zmm6
+    vpdpbusd     zmm6, zmm4, zmm27
+    vpmovsxbd    xmm7, dword ptr [\ptr + 204]
+    vpermd       zmm7, zmm20, zmm7
+    vpmulld      zmm6, zmm6, zmm7
+    vpaddd       zmm21, zmm21, zmm6
+
+    # Fold zmm21 -> \acc_ymm and subtract 32 * sc * bsums
+    vextracti64x4 ymm1, zmm21, 1
+    vpaddd       \acc_ymm, ymm21, ymm1
+    vpmovsxbw    ymm2, xmmword ptr [\ptr + 192]
+    vpmaddwd     ymm2, ymm2, ymm28
+    vpslld       ymm2, ymm2, 5
+    vpsubd       \acc_ymm, \acc_ymm, ymm2
+.endm
+
+# void q6k_matvec_rows_avx512vnni(const u8 *w /*rdi*/, const ActBlockK *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
+# 4-row register-blocked 512-bit AVX-512 VNNI Q6_K matvec (zero stack spills, 4x activation reuse,
+# 4-lane batch vcvtph2ps, 0-ULP scalar parity).
+.global q6k_matvec_rows_avx512vnni
+q6k_matvec_rows_avx512vnni:
+    test       rcx, rcx
+    jz         9f
+    push       rbx
+    push       r12
+    push       r13
+    mov        eax, 0x0F0F0F0F
+    vpbroadcastd ymm15, eax
+    mov        eax, 0x03030303
+    vpbroadcastd ymm14, eax
+    mov        eax, 0x0C0C0C0C
+    vpbroadcastd ymm13, eax
+    mov        eax, 0x30303030
+    vpbroadcastd ymm12, eax
+    vmovdqu32  zmm20, [rip + .Lq6_sc_perm]
+    mov        r10, rsi
+    mov        r11, rdx
+    imul       r9, r11, 210
+
+    cmp        rcx, 4
+    jb         .Lq6k_512_1check
+.Lq6k_512_4row:
+    lea        rbx, [rdi + r9]
+    lea        r12, [rbx + r9]
+    lea        r13, [r12 + r9]
+    vxorps     xmm0, xmm0, xmm0
+    mov        rsi, r10
+    mov        rdx, r11
+.Lq6k_512_4blk:
+    test       rdx, rdx
+    jz         .Lq6k_512_4store
+
+    # Preload full 256-byte activation block + bsums + d ONCE across all 4 rows
+    vmovdqu32  zmm24, [rsi + 32]
+    vmovdqu32  zmm25, [rsi + 96]
+    vmovdqu32  zmm26, [rsi + 160]
+    vmovdqu32  zmm27, [rsi + 224]
+    vmovdqu16  ymm28, [rsi + 288]
+    vbroadcastss xmm29, dword ptr [rsi]
+
+    q6k_512_row rdi, ymm8
+    q6k_512_row rbx, ymm9
+    q6k_512_row r12, ymm10
+    q6k_512_row r13, ymm11
+
+    vphaddd    ymm8, ymm8, ymm9
+    vphaddd    ymm10, ymm10, ymm11
+    vphaddd    ymm8, ymm8, ymm10
+    vextracti128 xmm9, ymm8, 1
+    vpaddd     xmm8, xmm8, xmm9
+    vcvtdq2ps  xmm8, xmm8
+
+    movzx      eax, word ptr [rdi + 208]
+    vmovd      xmm1, eax
+    vpinsrw    xmm1, xmm1, word ptr [rbx + 208], 1
+    vpinsrw    xmm1, xmm1, word ptr [r12 + 208], 2
+    vpinsrw    xmm1, xmm1, word ptr [r13 + 208], 3
+    vcvtph2ps  xmm1, xmm1
+    vmulps     xmm1, xmm1, xmm29
+    vfmadd231ps xmm0, xmm8, xmm1
+
+    add        rdi, 210
+    add        rbx, 210
+    add        r12, 210
+    add        r13, 210
+    add        rsi, 320
+    dec        rdx
+    jmp        .Lq6k_512_4blk
+.Lq6k_512_4store:
+    vmovups    [r8], xmm0
+    add        r8, 16
+    mov        rdi, r13
+    sub        rcx, 4
+    cmp        rcx, 4
+    jae        .Lq6k_512_4row
+
+.Lq6k_512_1check:
+    test       rcx, rcx
+    jz         .Lq6k_512_done
+.Lq6k_512_row:
+    vxorps     xmm0, xmm0, xmm0
+    mov        rsi, r10
+    mov        rdx, r11
+.Lq6k_512_blk:
+    test       rdx, rdx
+    jz         .Lq6k_512_store
+    vmovdqu32  zmm24, [rsi + 32]
+    vmovdqu32  zmm25, [rsi + 96]
+    vmovdqu32  zmm26, [rsi + 160]
+    vmovdqu32  zmm27, [rsi + 224]
+    vmovdqu16  ymm28, [rsi + 288]
+
+    q6k_512_row rdi, ymm8
+
+    vextracti128 xmm4, ymm8, 1
+    vpaddd     xmm8, xmm8, xmm4
+    vpshufd    xmm4, xmm8, 0x4E
+    vpaddd     xmm8, xmm8, xmm4
+    vpshufd    xmm4, xmm8, 0xB1
+    vpaddd     xmm8, xmm8, xmm4
+    vcvtdq2ps  xmm8, xmm8
+    movzx      eax, word ptr [rdi + 208]
+    vmovd      xmm3, eax
+    vcvtph2ps  xmm3, xmm3
+    vmulss     xmm3, xmm3, dword ptr [rsi]
+    vfmadd231ss xmm0, xmm8, xmm3
+
+    add        rdi, 210
+    add        rsi, 320
+    dec        rdx
     jmp        .Lq6k_512_blk
 .Lq6k_512_store:
     vmovss     dword ptr [r8], xmm0
@@ -1318,5 +1706,797 @@ q6k_matvec_rows_avx512vnni:
     dec        rcx
     jnz        .Lq6k_512_row
 
+.Lq6k_512_done:
     vzeroupper
+    pop        r13
+    pop        r12
+    pop        rbx
+9:  ret
+
+# ==============================================================================
+# v1.1 Batched Prefill GEMM Kernels (4-row / 8-token register-blocked)
+# ==============================================================================
+# Common SysV C ABI signature:
+#   void *_gemm_rows_*(
+#       const u8 *w,          /* rdi */
+#       const Act* x,         /* rsi */
+#       usize nb,             /* rdx */
+#       usize rows,           /* rcx */
+#       usize batch,          /* r8  */
+#       f32 *y,               /* r9  */
+#       usize y_stride_bytes, /* [rsp+8]  on entry -> [rsp+112] after 5 pushes + sub rsp, 64 */
+#       usize x_stride_bytes  /* [rsp+16] on entry -> [rsp+120] after 5 pushes + sub rsp, 64 */
+#   );
+
+.macro q8g_avx2_tok acc_xmm
+    vmovdqu    ymm12, [r15 + 8]
+    vpsignb    ymm13, ymm4, ymm4
+    vpsignb    ymm8, ymm12, ymm4
+    vpmaddubsw ymm8, ymm13, ymm8
+    vpmaddwd   ymm8, ymm8, ymm15
+
+    vpsignb    ymm13, ymm5, ymm5
+    vpsignb    ymm9, ymm12, ymm5
+    vpmaddubsw ymm9, ymm13, ymm9
+    vpmaddwd   ymm9, ymm9, ymm15
+
+    vpsignb    ymm13, ymm6, ymm6
+    vpsignb    ymm10, ymm12, ymm6
+    vpmaddubsw ymm10, ymm13, ymm10
+    vpmaddwd   ymm10, ymm10, ymm15
+
+    vpsignb    ymm13, ymm7, ymm7
+    vpsignb    ymm11, ymm12, ymm7
+    vpmaddubsw ymm11, ymm13, ymm11
+    vpmaddwd   ymm11, ymm11, ymm15
+
+    vphaddd    ymm8, ymm8, ymm9
+    vphaddd    ymm10, ymm10, ymm11
+    vphaddd    ymm8, ymm8, ymm10
+    vextracti128 xmm9, ymm8, 1
+    vpaddd     xmm8, xmm8, xmm9
+    vcvtdq2ps  xmm8, xmm8
+    vbroadcastss xmm9, dword ptr [r15]
+    vmulps     xmm9, xmm9, xmm14
+    vmulps     xmm8, xmm8, xmm9
+    vaddps     \acc_xmm, \acc_xmm, xmm8
+    add        r15, r14
+.endm
+
+# 4-row x 4-token AVX2 Q8_0 GEMM (zero stack spills in inner loop, 0-ULP bit-identical to q8_matvec_rows_avx2).
+.global q8_gemm_rows_avx2
+q8_gemm_rows_avx2:
+    test       rcx, rcx
+    jz         9f
+    test       r8, r8
+    jz         9f
+    push       rbx
+    push       r12
+    push       r13
+    push       r14
+    push       r15
+    sub        rsp, 64
+    mov        [rsp + 0], rsi            # x_base
+    mov        [rsp + 8], r9             # y_base
+    mov        [rsp + 16], rdx           # nb
+    mov        [rsp + 24], r8            # batch
+    imul       rax, rdx, 34
+    mov        [rsp + 32], rax           # row_bytes
+    mov        [rsp + 40], rcx           # rows_left
+    mov        [rsp + 48], rdi           # w_cur
+
+    cmp        qword ptr [rsp + 40], 4
+    jb         .Lq8g_avx2_rowtail
+
+.Lq8g_avx2_4row:
+    vpcmpeqw   ymm15, ymm15, ymm15
+    vpsrlw     ymm15, ymm15, 15          # 16 x i16 ones
+    mov        rax, [rsp + 24]
+    mov        [rsp + 56], rax           # t_left = batch
+    mov        r10, [rsp + 0]            # x_tile_base
+    mov        r11, [rsp + 8]            # y_tile_base
+
+.Lq8g_avx2_t4:
+    cmp        qword ptr [rsp + 56], 4
+    jb         .Lq8g_avx2_t1
+    mov        rdi, [rsp + 48]
+    mov        rax, [rsp + 32]
+    lea        rbx, [rdi + rax]
+    lea        r12, [rbx + rax]
+    lea        r13, [r12 + rax]
+    vxorps     xmm0, xmm0, xmm0
+    vxorps     xmm1, xmm1, xmm1
+    vxorps     xmm2, xmm2, xmm2
+    vxorps     xmm3, xmm3, xmm3
+    mov        rsi, r10
+    mov        rdx, [rsp + 16]
+    mov        r14, [rsp + 120]          # x_stride_bytes
+.Lq8g_avx2_blk:
+    test       rdx, rdx
+    jz         .Lq8g_avx2_t4store
+    prefetcht0 [rdi + 136]
+    prefetcht0 [rbx + 136]
+    prefetcht0 [r12 + 136]
+    prefetcht0 [r13 + 136]
+    vmovdqu    ymm4, [rdi + 2]
+    vmovdqu    ymm5, [rbx + 2]
+    vmovdqu    ymm6, [r12 + 2]
+    vmovdqu    ymm7, [r13 + 2]
+    movzx      eax, word ptr [rdi]
+    vmovd      xmm14, eax
+    vpinsrw    xmm14, xmm14, word ptr [rbx], 1
+    vpinsrw    xmm14, xmm14, word ptr [r12], 2
+    vpinsrw    xmm14, xmm14, word ptr [r13], 3
+    vcvtph2ps  xmm14, xmm14
+
+    mov        r15, rsi
+    q8g_avx2_tok xmm0
+    q8g_avx2_tok xmm1
+    q8g_avx2_tok xmm2
+    q8g_avx2_tok xmm3
+
+    add        rdi, 34
+    add        rbx, 34
+    add        r12, 34
+    add        r13, 34
+    add        rsi, 40
+    dec        rdx
+    jmp        .Lq8g_avx2_blk
+
+.Lq8g_avx2_t4store:
+    mov        r14, [rsp + 112]          # y_stride_bytes
+    mov        r15, r11
+    vmovups    [r15], xmm0
+    add        r15, r14
+    vmovups    [r15], xmm1
+    add        r15, r14
+    vmovups    [r15], xmm2
+    add        r15, r14
+    vmovups    [r15], xmm3
+    mov        rax, [rsp + 120]
+    shl        rax, 2
+    add        r10, rax
+    shl        r14, 2
+    add        r11, r14
+    sub        qword ptr [rsp + 56], 4
+    jmp        .Lq8g_avx2_t4
+
+.Lq8g_avx2_t1:
+    cmp        qword ptr [rsp + 56], 0
+    je         .Lq8g_avx2_next4
+    # Tail 1..3 tokens on the same 4 L1d-resident rows via q8_matvec_rows_avx2
+    mov        r12, r10
+    mov        r13, r11
+.Lq8g_avx2_t1loop:
+    mov        rdi, [rsp + 48]
+    mov        rsi, r12
+    mov        rdx, [rsp + 16]
+    mov        rcx, 4
+    mov        r8, r13
+    call       q8_matvec_rows_avx2
+    add        r12, [rsp + 120]
+    add        r13, [rsp + 112]
+    dec        qword ptr [rsp + 56]
+    jnz        .Lq8g_avx2_t1loop
+
+.Lq8g_avx2_next4:
+    mov        rax, [rsp + 32]
+    shl        rax, 2
+    add        [rsp + 48], rax           # w_cur += 4 * row_bytes
+    add        qword ptr [rsp + 8], 16   # y_base += 4 floats
+    sub        qword ptr [rsp + 40], 4
+    cmp        qword ptr [rsp + 40], 4
+    jae        .Lq8g_avx2_4row
+
+.Lq8g_avx2_rowtail:
+    cmp        qword ptr [rsp + 40], 0
+    je         .Lq8g_avx2_done
+    mov        r12, [rsp + 0]            # x_cur
+    mov        r13, [rsp + 8]            # y_cur
+    mov        rbx, [rsp + 24]           # t_left = batch
+.Lq8g_avx2_rtloop:
+    mov        rdi, [rsp + 48]
+    mov        rsi, r12
+    mov        rdx, [rsp + 16]
+    mov        rcx, [rsp + 40]
+    mov        r8, r13
+    call       q8_matvec_rows_avx2
+    add        r12, [rsp + 120]
+    add        r13, [rsp + 112]
+    dec        rbx
+    jnz        .Lq8g_avx2_rtloop
+
+.Lq8g_avx2_done:
+    vzeroupper
+    add        rsp, 64
+    pop        r15
+    pop        r14
+    pop        r13
+    pop        r12
+    pop        rbx
+9:  ret
+
+# Helper macro for 4-row x 8-token AVX-512 VNNI Q8_0 GEMM (2 blocks per iter, 0-ULP block-order).
+# Expects unpacked weights in zmm20..zmm23, converted 8 f32 weight scales in ymm24,
+# permute indices in zmm31, token ptr in r15, x_stride_bytes in r14.
+.macro q8g_512_tok_pair acc_xmm
+    vmovdqu32    ymm25, [r15 + 8]
+    vinserti64x4 zmm25, zmm25, [r15 + 48], 1
+    vmovd        xmm9, dword ptr [r15 + 4]
+    vpinsrd      xmm9, xmm9, dword ptr [r15 + 44], 1
+    vpbroadcastq ymm26, xmm9
+    vmovss       xmm9, dword ptr [r15]
+    vinsertps    xmm9, xmm9, dword ptr [r15 + 40], 0x10
+    vpbroadcastq ymm27, xmm9
+
+    vpxord       zmm10, zmm10, zmm10
+    vpdpbusd     zmm10, zmm20, zmm25
+    vpxord       zmm11, zmm11, zmm11
+    vpdpbusd     zmm11, zmm21, zmm25
+    vpxord       zmm12, zmm12, zmm12
+    vpdpbusd     zmm12, zmm22, zmm25
+    vpxord       zmm13, zmm13, zmm13
+    vpdpbusd     zmm13, zmm23, zmm25
+
+    vshufi32x4   zmm16, zmm10, zmm11, 0x88
+    vshufi32x4   zmm17, zmm10, zmm11, 0xDD
+    vpaddd       zmm16, zmm16, zmm17
+    vshufi32x4   zmm18, zmm12, zmm13, 0x88
+    vshufi32x4   zmm19, zmm12, zmm13, 0xDD
+    vpaddd       zmm18, zmm18, zmm19
+
+    vpshufd      zmm17, zmm16, 0x4E
+    vpaddd       zmm16, zmm16, zmm17
+    vpshufd      zmm17, zmm16, 0xB1
+    vpaddd       zmm16, zmm16, zmm17
+    vpshufd      zmm19, zmm18, 0x4E
+    vpaddd       zmm18, zmm18, zmm19
+    vpshufd      zmm19, zmm18, 0xB1
+    vpaddd       zmm18, zmm18, zmm19
+
+    vpermt2d     zmm16, zmm31, zmm18
+    vpsubd       ymm16, ymm16, ymm26
+    vcvtdq2ps    ymm16, ymm16
+    vmulps       ymm27, ymm24, ymm27
+    vmulps       ymm16, ymm16, ymm27
+    vextractf32x4 xmm17, ymm16, 1
+    vshufps      xmm18, xmm16, xmm17, 0x88
+    vshufps      xmm17, xmm16, xmm17, 0xDD
+    vaddps       \acc_xmm, \acc_xmm, xmm18
+    vaddps       \acc_xmm, \acc_xmm, xmm17
+    add          r15, r14
+.endm
+
+.macro q8g_512_tok_odd acc_xmm
+    vmovdqu32    ymm25, [r15 + 8]
+    vpxord       ymm10, ymm10, ymm10
+    vpdpbusd     ymm10, ymm20, ymm25
+    vpxord       ymm11, ymm11, ymm11
+    vpdpbusd     ymm11, ymm21, ymm25
+    vpxord       ymm12, ymm12, ymm12
+    vpdpbusd     ymm12, ymm22, ymm25
+    vpxord       ymm13, ymm13, ymm13
+    vpdpbusd     ymm13, ymm23, ymm25
+
+    vphaddd      ymm10, ymm10, ymm11
+    vphaddd      ymm12, ymm12, ymm13
+    vphaddd      ymm10, ymm10, ymm12
+    vextracti128 xmm11, ymm10, 1
+    vpaddd       xmm10, xmm10, xmm11
+    vpbroadcastd xmm9, dword ptr [r15 + 4]
+    vpsubd       xmm10, xmm10, xmm9
+    vcvtdq2ps    xmm10, xmm10
+    vbroadcastss xmm9, dword ptr [r15]
+    vmulps       xmm9, xmm9, xmm24
+    vmulps       xmm10, xmm10, xmm9
+    vaddps       \acc_xmm, \acc_xmm, xmm10
+    add          r15, r14
+.endm
+
+# 4-row x 8-token 512-bit AVX-512 VNNI Q8_0 GEMM (unpacks weights & scales ONCE per 8 tokens,
+# 0-ULP bit-identical to q8_matvec_rows_avx512vnni).
+.global q8_gemm_rows_avx512vnni
+q8_gemm_rows_avx512vnni:
+    test       rcx, rcx
+    jz         9f
+    test       r8, r8
+    jz         9f
+    push       rbx
+    push       r12
+    push       r13
+    push       r14
+    push       r15
+    sub        rsp, 64
+    mov        [rsp + 0], rsi            # x_base
+    mov        [rsp + 8], r9             # y_base
+    mov        [rsp + 16], rdx           # nb
+    mov        [rsp + 24], r8            # batch
+    imul       rax, rdx, 34
+    mov        [rsp + 32], rax           # row_bytes
+    mov        [rsp + 40], rcx           # rows_left
+    mov        [rsp + 48], rdi           # w_cur
+
+    cmp        qword ptr [rsp + 40], 4
+    jb         .Lq8g_512_rowtail
+
+.Lq8g_512_4row:
+    mov        eax, 0x80808080
+    vpbroadcastd zmm30, eax
+    vmovdqu32  zmm31, [rip + .Lvnni_perm_idx]
+    mov        rax, [rsp + 24]
+    mov        [rsp + 56], rax           # t_left = batch
+    mov        r10, [rsp + 0]            # x_tile_base
+    mov        r11, [rsp + 8]            # y_tile_base
+
+.Lq8g_512_t8:
+    cmp        qword ptr [rsp + 56], 8
+    jb         .Lq8g_512_t1
+    mov        rdi, [rsp + 48]
+    mov        rax, [rsp + 32]
+    lea        rbx, [rdi + rax]
+    lea        r12, [rbx + rax]
+    lea        r13, [r12 + rax]
+    vxorps     xmm0, xmm0, xmm0
+    vxorps     xmm1, xmm1, xmm1
+    vxorps     xmm2, xmm2, xmm2
+    vxorps     xmm3, xmm3, xmm3
+    vxorps     xmm4, xmm4, xmm4
+    vxorps     xmm5, xmm5, xmm5
+    vxorps     xmm6, xmm6, xmm6
+    vxorps     xmm7, xmm7, xmm7
+    mov        rsi, r10
+    mov        rdx, [rsp + 16]
+    mov        r14, [rsp + 120]          # x_stride_bytes
+
+.Lq8g_512_pair:
+    cmp        rdx, 2
+    jb         .Lq8g_512_odd
+    prefetcht0 [rdi + 204]
+    prefetcht0 [rbx + 204]
+    prefetcht0 [r12 + 204]
+    prefetcht0 [r13 + 204]
+
+    # Load & XOR 4 weight rows x 2 blocks ONCE across all 8 tokens
+    vmovdqu32    ymm20, [rdi + 2]
+    vinserti64x4 zmm20, zmm20, [rdi + 36], 1
+    vpxord       zmm20, zmm20, zmm30
+    vmovdqu32    ymm21, [rbx + 2]
+    vinserti64x4 zmm21, zmm21, [rbx + 36], 1
+    vpxord       zmm21, zmm21, zmm30
+    vmovdqu32    ymm22, [r12 + 2]
+    vinserti64x4 zmm22, zmm22, [r12 + 36], 1
+    vpxord       zmm22, zmm22, zmm30
+    vmovdqu32    ymm23, [r13 + 2]
+    vinserti64x4 zmm23, zmm23, [r13 + 36], 1
+    vpxord       zmm23, zmm23, zmm30
+
+    # Batch-convert all 8 f16 weight scales ONCE -> ymm24
+    movzx        eax, word ptr [rdi]
+    vmovd        xmm9, eax
+    vpinsrw      xmm9, xmm9, word ptr [rdi + 34], 1
+    vpinsrw      xmm9, xmm9, word ptr [rbx], 2
+    vpinsrw      xmm9, xmm9, word ptr [rbx + 34], 3
+    vpinsrw      xmm9, xmm9, word ptr [r12], 4
+    vpinsrw      xmm9, xmm9, word ptr [r12 + 34], 5
+    vpinsrw      xmm9, xmm9, word ptr [r13], 6
+    vpinsrw      xmm9, xmm9, word ptr [r13 + 34], 7
+    vcvtph2ps    ymm24, xmm9
+
+    mov          r15, rsi
+    q8g_512_tok_pair xmm0
+    q8g_512_tok_pair xmm1
+    q8g_512_tok_pair xmm2
+    q8g_512_tok_pair xmm3
+    q8g_512_tok_pair xmm4
+    q8g_512_tok_pair xmm5
+    q8g_512_tok_pair xmm6
+    q8g_512_tok_pair xmm7
+
+    add          rdi, 68
+    add          rbx, 68
+    add          r12, 68
+    add          r13, 68
+    add          rsi, 80
+    sub          rdx, 2
+    jmp          .Lq8g_512_pair
+
+.Lq8g_512_odd:
+    test         rdx, rdx
+    jz           .Lq8g_512_t8store
+    vmovdqu32    ymm20, [rdi + 2]
+    vpxord       ymm20, ymm20, ymm30
+    vmovdqu32    ymm21, [rbx + 2]
+    vpxord       ymm21, ymm21, ymm30
+    vmovdqu32    ymm22, [r12 + 2]
+    vpxord       ymm22, ymm22, ymm30
+    vmovdqu32    ymm23, [r13 + 2]
+    vpxord       ymm23, ymm23, ymm30
+    movzx        eax, word ptr [rdi]
+    vmovd        xmm9, eax
+    vpinsrw      xmm9, xmm9, word ptr [rbx], 1
+    vpinsrw      xmm9, xmm9, word ptr [r12], 2
+    vpinsrw      xmm9, xmm9, word ptr [r13], 3
+    vcvtph2ps    xmm24, xmm9
+
+    mov          r15, rsi
+    q8g_512_tok_odd xmm0
+    q8g_512_tok_odd xmm1
+    q8g_512_tok_odd xmm2
+    q8g_512_tok_odd xmm3
+    q8g_512_tok_odd xmm4
+    q8g_512_tok_odd xmm5
+    q8g_512_tok_odd xmm6
+    q8g_512_tok_odd xmm7
+
+.Lq8g_512_t8store:
+    mov          r14, [rsp + 112]        # y_stride_bytes
+    mov          r15, r11
+    vmovups      [r15], xmm0
+    add          r15, r14
+    vmovups      [r15], xmm1
+    add          r15, r14
+    vmovups      [r15], xmm2
+    add          r15, r14
+    vmovups      [r15], xmm3
+    add          r15, r14
+    vmovups      [r15], xmm4
+    add          r15, r14
+    vmovups      [r15], xmm5
+    add          r15, r14
+    vmovups      [r15], xmm6
+    add          r15, r14
+    vmovups      [r15], xmm7
+    mov          rax, [rsp + 120]
+    shl          rax, 3
+    add          r10, rax
+    shl          r14, 3
+    add          r11, r14
+    sub          qword ptr [rsp + 56], 8
+    jmp          .Lq8g_512_t8
+
+.Lq8g_512_t1:
+    cmp          qword ptr [rsp + 56], 0
+    je           .Lq8g_512_next4
+    mov          r12, r10
+    mov          r13, r11
+.Lq8g_512_t1loop:
+    mov          rdi, [rsp + 48]
+    mov          rsi, r12
+    mov          rdx, [rsp + 16]
+    mov          rcx, 4
+    mov          r8, r13
+    call         q8_matvec_rows_avx512vnni
+    add          r12, [rsp + 120]
+    add          r13, [rsp + 112]
+    dec          qword ptr [rsp + 56]
+    jnz          .Lq8g_512_t1loop
+
+.Lq8g_512_next4:
+    mov          rax, [rsp + 32]
+    shl          rax, 2
+    add          [rsp + 48], rax
+    add          qword ptr [rsp + 8], 16
+    sub          qword ptr [rsp + 40], 4
+    cmp          qword ptr [rsp + 40], 4
+    jae          .Lq8g_512_4row
+
+.Lq8g_512_rowtail:
+    cmp          qword ptr [rsp + 40], 0
+    je           .Lq8g_512_done
+    mov          r12, [rsp + 0]
+    mov          r13, [rsp + 8]
+    mov          rbx, [rsp + 24]
+.Lq8g_512_rtloop:
+    mov          rdi, [rsp + 48]
+    mov          rsi, r12
+    mov          rdx, [rsp + 16]
+    mov          rcx, [rsp + 40]
+    mov          r8, r13
+    call         q8_matvec_rows_avx512vnni
+    add          r12, [rsp + 120]
+    add          r13, [rsp + 112]
+    dec          rbx
+    jnz          .Lq8g_512_rtloop
+
+.Lq8g_512_done:
+    vzeroupper
+    add          rsp, 64
+    pop          r15
+    pop          r14
+    pop          r13
+    pop          r12
+    pop          rbx
+9:  ret
+
+# Helper macro for 1-row x 8-token AVX-512 VNNI Q4_K GEMM:
+# Unpacks 64 weights + scale broadcast ONCE, runs 8 x vpdpbusd into zmm8..zmm15.
+.macro q4kg_512_grp grp, perm_zmm
+    vmovdqu32    ymm2, [rdi + 16 + \grp * 32]
+    vpandd       ymm3, ymm2, ymm28
+    vpsrlw       ymm4, ymm2, 4
+    vpandd       ymm4, ymm4, ymm28
+    vinserti64x4 zmm3, zmm3, ymm4, 1
+    vpermd       zmm5, \perm_zmm, zmm16
+    mov          r15, rsi
+    .irp tk, 8, 9, 10, 11, 12, 13, 14, 15
+        vpxord   zmm4, zmm4, zmm4
+        vpdpbusd zmm4, zmm3, [r15 + 32 + \grp * 64]
+        vpmulld  zmm4, zmm4, zmm5
+        vpaddd   zmm\tk, zmm\tk, zmm4
+        add      r15, r14
+    .endr
+.endm
+
+# 1-row x 8-token 512-bit AVX-512 VNNI Q4_K GEMM: unpacks Q4_K nibbles and 12-byte scales ONCE
+# across 8 tokens, reusing L1d-resident weight rows across the full batch.
+.global q4k_gemm_rows_avx512vnni
+q4k_gemm_rows_avx512vnni:
+    test       rcx, rcx
+    jz         9f
+    test       r8, r8
+    jz         9f
+    push       rbx
+    push       r12
+    push       r13
+    push       r14
+    push       r15
+    sub        rsp, 64
+    mov        [rsp + 0], rsi            # x_base
+    mov        [rsp + 8], r9             # y_base
+    mov        [rsp + 16], rdx           # nb
+    mov        [rsp + 24], r8            # batch
+    imul       rax, rdx, 144
+    mov        [rsp + 32], rax           # row_bytes
+    mov        [rsp + 40], rcx           # rows_left
+    mov        [rsp + 48], rdi           # w_cur
+
+.Lq4kg_512_row:
+    mov        eax, 0x0F0F0F0F
+    vpbroadcastd ymm28, eax
+    vmovdqu32  zmm20, [rip + .Lq4_p0]
+    vmovdqu32  zmm21, [rip + .Lq4_p1]
+    vmovdqu32  zmm22, [rip + .Lq4_p2]
+    vmovdqu32  zmm23, [rip + .Lq4_p3]
+    mov        rax, [rsp + 24]
+    mov        [rsp + 56], rax           # t_left = batch
+    mov        r10, [rsp + 0]            # x_tile_base
+    mov        r11, [rsp + 8]            # y_tile_base
+
+.Lq4kg_512_t8:
+    cmp        qword ptr [rsp + 56], 8
+    jb         .Lq4kg_512_t1
+    mov        rdi, [rsp + 48]
+    mov        rsi, r10
+    mov        rdx, [rsp + 16]
+    vxorps     xmm0, xmm0, xmm0          # [t0, t1, t2, t3]
+    vxorps     xmm1, xmm1, xmm1          # [t4, t5, t6, t7]
+
+.Lq4kg_512_blk:
+    test       rdx, rdx
+    jz         .Lq4kg_512_t8store
+    prefetcht0 [rdi + 288]
+
+    # Unpack 12-byte scales ONCE -> zmm16 (8 x i32 sc) and xmm17 (8 x i16 m)
+    mov        eax, dword ptr [rdi + 4]
+    mov        r14d, eax
+    and        r14d, 0x3F3F3F3F
+    vmovd      xmm2, r14d
+    shr        eax, 6
+    and        eax, 0x03030303
+    shl        eax, 4
+    mov        r15d, dword ptr [rdi + 12]
+    mov        r14d, r15d
+    and        r14d, 0x0F0F0F0F
+    or         eax, r14d
+    vpinsrd    xmm2, xmm2, eax, 1
+    vpmovzxbd  ymm16, xmm2
+
+    mov        eax, dword ptr [rdi + 8]
+    mov        r14d, eax
+    and        r14d, 0x3F3F3F3F
+    vmovd      xmm2, r14d
+    shr        eax, 6
+    and        eax, 0x03030303
+    shl        eax, 4
+    shr        r15d, 4
+    and        r15d, 0x0F0F0F0F
+    or         eax, r15d
+    vpinsrd    xmm2, xmm2, eax, 1
+    vpmovzxbw  xmm17, xmm2
+
+    # Load d and dmin ONCE -> xmm18 = [d x 4], xmm19 = [dmin x 4]
+    vmovd      xmm2, dword ptr [rdi]
+    vcvtph2ps  xmm2, xmm2
+    vbroadcastss xmm18, xmm2
+    vpshufd    xmm19, xmm2, 0x55
+
+    mov        r14, [rsp + 120]          # x_stride_bytes
+    # Compute min terms for tokens 0..3 -> xmm6, and load x[t0..t3].d -> xmm24
+    mov        r15, rsi
+    vmovss     xmm24, dword ptr [r15]
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm6, xmm17, xmm3
+    add        r15, r14
+
+    vinsertps  xmm24, xmm24, dword ptr [r15], 0x10
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm7, xmm17, xmm3
+    add        r15, r14
+
+    vinsertps  xmm24, xmm24, dword ptr [r15], 0x20
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm8, xmm17, xmm3
+    add        r15, r14
+
+    vinsertps  xmm24, xmm24, dword ptr [r15], 0x30
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm9, xmm17, xmm3
+    add        r15, r14
+
+    vphaddd    xmm6, xmm6, xmm7
+    vphaddd    xmm8, xmm8, xmm9
+    vphaddd    xmm6, xmm6, xmm8
+    vcvtdq2ps  xmm6, xmm6
+    vmulps     xmm2, xmm19, xmm24
+    vfnmadd231ps xmm0, xmm6, xmm2
+
+    # Compute min terms for tokens 4..7 -> xmm6, and load x[t4..t7].d -> xmm25
+    vmovss     xmm25, dword ptr [r15]
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm6, xmm17, xmm3
+    add        r15, r14
+
+    vinsertps  xmm25, xmm25, dword ptr [r15], 0x10
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm7, xmm17, xmm3
+    add        r15, r14
+
+    vinsertps  xmm25, xmm25, dword ptr [r15], 0x20
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm8, xmm17, xmm3
+    add        r15, r14
+
+    vinsertps  xmm25, xmm25, dword ptr [r15], 0x30
+    vmovdqu    ymm3, [r15 + 288]
+    vphaddw    ymm3, ymm3, ymm3
+    vextracti128 xmm4, ymm3, 1
+    vpunpcklqdq xmm3, xmm3, xmm4
+    vpmaddwd   xmm9, xmm17, xmm3
+
+    vphaddd    xmm6, xmm6, xmm7
+    vphaddd    xmm8, xmm8, xmm9
+    vphaddd    xmm6, xmm6, xmm8
+    vcvtdq2ps  xmm6, xmm6
+    vmulps     xmm2, xmm19, xmm25
+    vfnmadd231ps xmm1, xmm6, xmm2
+
+    # Zero 8 token dot accumulators (zmm8..zmm15) and run 4 groups x 8 tokens
+    .irp tk, 8, 9, 10, 11, 12, 13, 14, 15
+        vpxord zmm\tk, zmm\tk, zmm\tk
+    .endr
+    q4kg_512_grp 0, zmm20
+    q4kg_512_grp 1, zmm21
+    q4kg_512_grp 2, zmm22
+    q4kg_512_grp 3, zmm23
+
+    # Fold zmm8..11 -> xmm8 = [dot_t0..t3]
+    vextracti64x4 ymm2, zmm8, 1
+    vpaddd     ymm8, ymm8, ymm2
+    vextracti64x4 ymm2, zmm9, 1
+    vpaddd     ymm9, ymm9, ymm2
+    vextracti64x4 ymm2, zmm10, 1
+    vpaddd     ymm10, ymm10, ymm2
+    vextracti64x4 ymm2, zmm11, 1
+    vpaddd     ymm11, ymm11, ymm2
+    vphaddd    ymm8, ymm8, ymm9
+    vphaddd    ymm10, ymm10, ymm11
+    vphaddd    ymm8, ymm8, ymm10
+    vextracti128 xmm9, ymm8, 1
+    vpaddd     xmm8, xmm8, xmm9
+    vcvtdq2ps  xmm8, xmm8
+    vmulps     xmm2, xmm18, xmm24
+    vfmadd231ps xmm0, xmm8, xmm2
+
+    # Fold zmm12..15 -> xmm12 = [dot_t4..t7]
+    vextracti64x4 ymm2, zmm12, 1
+    vpaddd     ymm12, ymm12, ymm2
+    vextracti64x4 ymm2, zmm13, 1
+    vpaddd     ymm13, ymm13, ymm2
+    vextracti64x4 ymm2, zmm14, 1
+    vpaddd     ymm14, ymm14, ymm2
+    vextracti64x4 ymm2, zmm15, 1
+    vpaddd     ymm15, ymm15, ymm2
+    vphaddd    ymm12, ymm12, ymm13
+    vphaddd    ymm14, ymm14, ymm15
+    vphaddd    ymm12, ymm12, ymm14
+    vextracti128 xmm13, ymm12, 1
+    vpaddd     xmm12, xmm12, xmm13
+    vcvtdq2ps  xmm12, xmm12
+    vmulps     xmm2, xmm18, xmm25
+    vfmadd231ps xmm1, xmm12, xmm2
+
+    add        rdi, 144
+    add        rsi, 320
+    dec        rdx
+    jmp        .Lq4kg_512_blk
+
+.Lq4kg_512_t8store:
+    mov        r14, [rsp + 112]          # y_stride_bytes
+    mov        r15, r11
+    vmovss     dword ptr [r15], xmm0
+    add        r15, r14
+    vextractps dword ptr [r15], xmm0, 1
+    add        r15, r14
+    vextractps dword ptr [r15], xmm0, 2
+    add        r15, r14
+    vextractps dword ptr [r15], xmm0, 3
+    add        r15, r14
+    vmovss     dword ptr [r15], xmm1
+    add        r15, r14
+    vextractps dword ptr [r15], xmm1, 1
+    add        r15, r14
+    vextractps dword ptr [r15], xmm1, 2
+    add        r15, r14
+    vextractps dword ptr [r15], xmm1, 3
+
+    mov        rax, [rsp + 120]
+    shl        rax, 3
+    add        r10, rax
+    shl        r14, 3
+    add        r11, r14
+    sub        qword ptr [rsp + 56], 8
+    jmp        .Lq4kg_512_t8
+
+.Lq4kg_512_t1:
+    cmp        qword ptr [rsp + 56], 0
+    je         .Lq4kg_512_nextrow
+    mov        r12, r10
+    mov        r13, r11
+.Lq4kg_512_t1loop:
+    mov        rdi, [rsp + 48]
+    mov        rsi, r12
+    mov        rdx, [rsp + 16]
+    mov        rcx, 1
+    mov        r8, r13
+    call       q4k_matvec_rows_avx512vnni
+    add        r12, [rsp + 120]
+    add        r13, [rsp + 112]
+    dec        qword ptr [rsp + 56]
+    jnz        .Lq4kg_512_t1loop
+
+.Lq4kg_512_nextrow:
+    mov        rax, [rsp + 32]
+    add        [rsp + 48], rax
+    add        qword ptr [rsp + 8], 4
+    dec        qword ptr [rsp + 40]
+    jnz        .Lq4kg_512_row
+
+    vzeroupper
+    add        rsp, 64
+    pop        r15
+    pop        r14
+    pop        r13
+    pop        r12
+    pop        rbx
 9:  ret
