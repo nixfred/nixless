@@ -1,5 +1,6 @@
-//! Byte-level BPE tokenizer loaded in place from GGUF metadata (PRD section 9, M3 step b).
-//! Supports Qwen2/Qwen3 (`tokenizer.ggml.model = "gpt2"`, `pre = "qwen2"`).
+//! Byte-level BPE tokenizer loaded in place from GGUF metadata (PRD section 9, M3 + M7).
+//! Supports Qwen2/Qwen3 (`pre = "qwen2"`), Llama-3 (`pre = "llama-bpe"` / `"llama3"`),
+//! and SmolLM2/GPT-2 (`pre = "smollm"` / `"gpt-2"`).
 //! Zero general heap: all lookup tables live in a caller-provided arena slice,
 //! and token strings point directly into the GGUF bytes. Pure integer logic
 //! (no floating point), so it runs both inside the soft-float kernel and on host tests.
@@ -40,8 +41,15 @@ const MergeSlot = extern struct {
 };
 
 const EMPTY_RANK: u32 = 0xFFFF_FFFF;
-const MAX_SPECIALS: usize = 128;
+const MAX_SPECIALS: usize = 512;
 const BPE_WORK_CAP: usize = 2048;
+
+pub const PreKind = enum(u8) {
+    qwen2,
+    llama3,
+    smollm,
+    gpt2,
+};
 
 const Gpt2Tables = struct {
     byte_to_cp: [256]u16,
@@ -165,7 +173,10 @@ pub const Tokenizer = struct {
     special_count: usize,
     bos_id: u32,
     eos_id: u32,
+    unk_id: u32,
     add_bos: bool,
+    ignore_merges: bool,
+    pre_kind: PreKind,
     /// Scratch buffers inside the arena so BPE never stresses the 16 KiB kernel stack.
     work_ids: []u32,
     work_ranks: []u32,
@@ -197,8 +208,23 @@ pub const Tokenizer = struct {
     pub fn init(m: *const gguf.Model, arena: []u8, out: *Tokenizer) Error!void {
         const model_kind = m.findString("tokenizer.ggml.model") orelse return error.MissingMetadata;
         if (!std.mem.eql(u8, model_kind, "gpt2")) return error.UnsupportedModel;
+        var pre_kind: PreKind = .qwen2;
+        var default_add_bos = false;
+        var ignore_merges = false;
         if (m.findString("tokenizer.ggml.pre")) |pre| {
-            if (!std.mem.eql(u8, pre, "qwen2") and !std.mem.eql(u8, pre, "qwen3")) return error.UnsupportedModel;
+            if (std.mem.eql(u8, pre, "qwen2") or std.mem.eql(u8, pre, "qwen3") or std.mem.eql(u8, pre, "default")) {
+                pre_kind = .qwen2;
+            } else if (std.mem.eql(u8, pre, "llama-bpe") or std.mem.eql(u8, pre, "llama3") or std.mem.eql(u8, pre, "llama-v3")) {
+                pre_kind = .llama3;
+                default_add_bos = true;
+                ignore_merges = true;
+            } else if (std.mem.eql(u8, pre, "smollm")) {
+                pre_kind = .smollm;
+            } else if (std.mem.eql(u8, pre, "gpt-2") or std.mem.eql(u8, pre, "gpt2")) {
+                pre_kind = .gpt2;
+            } else {
+                return error.UnsupportedModel;
+            }
         }
 
         var toks_iter = m.stringArray("tokenizer.ggml.tokens") orelse return error.MissingMetadata;
@@ -215,7 +241,8 @@ pub const Tokenizer = struct {
 
         const bos_raw = m.findUint("tokenizer.ggml.bos_token_id") orelse 0;
         const eos_raw = m.findUint("tokenizer.ggml.eos_token_id") orelse 0;
-        if (bos_raw > std.math.maxInt(u32) or eos_raw > std.math.maxInt(u32)) return error.BadTokenizer;
+        const unk_raw = m.findUint("tokenizer.ggml.unknown_token_id") orelse 0;
+        if (bos_raw > std.math.maxInt(u32) or eos_raw > std.math.maxInt(u32) or unk_raw > std.math.maxInt(u32)) return error.BadTokenizer;
 
         const tok_cap = try nextPow2(n_vocab * 2);
         const merge_cap = try nextPow2(@max(n_merges * 2, 16));
@@ -265,7 +292,10 @@ pub const Tokenizer = struct {
             .special_count = 0,
             .bos_id = @intCast(bos_raw),
             .eos_id = @intCast(eos_raw),
-            .add_bos = m.findBool("tokenizer.ggml.add_bos_token") orelse false,
+            .unk_id = @intCast(unk_raw),
+            .add_bos = m.findBool("tokenizer.ggml.add_bos_token") orelse default_add_bos,
+            .ignore_merges = ignore_merges,
+            .pre_kind = pre_kind,
             .work_ids = work_ids,
             .work_ranks = work_ranks,
             .work_merged = work_merged,
@@ -287,11 +317,12 @@ pub const Tokenizer = struct {
             }
         }
 
-        // Precompute direct IDs for all 256 single-byte GPT-2 tokens.
+        // Precompute direct IDs for all 256 single-byte GPT-2 tokens (fallback to unk_id when
+        // a vocab omits unused control / invalid-UTF8 single-byte entries, e.g. SmolLM2).
         for (0..256) |b| {
             var tmp: [4]u8 = undefined;
             const s = encodeUtf8Cp(gpt2_tables.byte_to_cp[b], &tmp);
-            out.byte_tok_id[b] = out.findToken(s) orelse return error.BadTokenizer;
+            out.byte_tok_id[b] = out.findToken(s) orelse out.unk_id;
         }
 
         // Populate merge hash table: (left_id << 32 | right_id) -> (rank, merged_id).
@@ -375,15 +406,15 @@ pub const Tokenizer = struct {
         return null;
     }
 
-    /// Hand-written Qwen2/Qwen3 pre-tokenizer: matches one piece at `text[pos..]`.
+    /// Hand-written Qwen2/Qwen3 (`max_digits=1`) and Llama-3 (`max_digits=3`) pre-tokenizer.
     /// Regex: (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
     ///      | [^\r\n\p{L}\p{N}]?\p{L}+
-    ///      | \p{N}
+    ///      | \p{N}{1,max_digits}
     ///      |  ?[^\s\p{L}\p{N}]+[\r\n]*
     ///      | \s*[\r\n]+
     ///      | \s+(?!\S)
     ///      | \s+
-    fn nextPiece(text: []const u8, pos: usize) usize {
+    fn nextPieceQwenOrLlama3(text: []const u8, pos: usize, max_digits: usize) usize {
         // Branch 1: English contractions
         if (text[pos] == '\'' and pos + 1 < text.len) {
             const c1 = asciiLower(text[pos + 1]);
@@ -424,8 +455,18 @@ pub const Tokenizer = struct {
             }
         }
 
-        // Branch 3: \p{N} (single digit/number)
-        if (is_n0) return pos + d0.len;
+        // Branch 3: \p{N} (Qwen2) or \p{N}{1,3} (Llama-3)
+        if (is_n0) {
+            var p = pos + d0.len;
+            var cnt: usize = 1;
+            while (cnt < max_digits and p < text.len) {
+                const d = decodeUtf8(text[p..]);
+                if (!uni.isNumber(d.cp)) break;
+                p += d.len;
+                cnt += 1;
+            }
+            return p;
+        }
 
         // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
         {
@@ -475,8 +516,129 @@ pub const Tokenizer = struct {
         return pos + d0.len;
     }
 
+    /// Hand-written GPT-2 / SmolLM2 stage-2 pre-tokenizer:
+    /// Regex: 's|'t|'re|'ve|'m|'ll|'d |  ?\p{L}+ |  ?\p{N}+ |  ?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+
+    fn nextPieceGpt2(text: []const u8, pos: usize) usize {
+        if (text[pos] == '\'' and pos + 1 < text.len) {
+            const c1 = text[pos + 1];
+            if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return pos + 2;
+            if (pos + 2 < text.len) {
+                const c2 = text[pos + 2];
+                if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) {
+                    return pos + 3;
+                }
+            }
+        }
+
+        const d0 = decodeUtf8(text[pos..]);
+        const is_l0 = uni.isLetter(d0.cp);
+        const is_n0 = uni.isNumber(d0.cp);
+        const is_s0 = uni.isWhitespace(d0.cp);
+
+        //  ?\p{L}+
+        if (is_l0) {
+            var p = pos + d0.len;
+            while (p < text.len) {
+                const d = decodeUtf8(text[p..]);
+                if (!uni.isLetter(d.cp)) break;
+                p += d.len;
+            }
+            return p;
+        }
+        if (d0.cp == ' ' and pos + 1 < text.len) {
+            const d1 = decodeUtf8(text[pos + 1 ..]);
+            if (uni.isLetter(d1.cp)) {
+                var p = pos + 1 + d1.len;
+                while (p < text.len) {
+                    const d = decodeUtf8(text[p..]);
+                    if (!uni.isLetter(d.cp)) break;
+                    p += d.len;
+                }
+                return p;
+            }
+            if (uni.isNumber(d1.cp)) {
+                var p = pos + 1 + d1.len;
+                while (p < text.len) {
+                    const d = decodeUtf8(text[p..]);
+                    if (!uni.isNumber(d.cp)) break;
+                    p += d.len;
+                }
+                return p;
+            }
+            if (!uni.isWhitespace(d1.cp)) {
+                var p = pos + 1 + d1.len;
+                while (p < text.len) {
+                    const d = decodeUtf8(text[p..]);
+                    if (uni.isWhitespace(d.cp) or uni.isLetter(d.cp) or uni.isNumber(d.cp)) break;
+                    p += d.len;
+                }
+                return p;
+            }
+        }
+
+        // \p{N}+
+        if (is_n0) {
+            var p = pos + d0.len;
+            while (p < text.len) {
+                const d = decodeUtf8(text[p..]);
+                if (!uni.isNumber(d.cp)) break;
+                p += d.len;
+            }
+            return p;
+        }
+
+        // [^\s\p{L}\p{N}]+
+        if (!is_s0 and !is_l0 and !is_n0) {
+            var p = pos + d0.len;
+            while (p < text.len) {
+                const d = decodeUtf8(text[p..]);
+                if (uni.isWhitespace(d.cp) or uni.isLetter(d.cp) or uni.isNumber(d.cp)) break;
+                p += d.len;
+            }
+            return p;
+        }
+
+        // \s+(?!\S) | \s+
+        if (is_s0) {
+            var p = pos;
+            var prev_start: usize = pos;
+            var count: usize = 0;
+            while (p < text.len) {
+                const d = decodeUtf8(text[p..]);
+                if (!uni.isWhitespace(d.cp)) break;
+                prev_start = p;
+                p += d.len;
+                count += 1;
+            }
+            if (p == text.len) return p;
+            if (count >= 2) return prev_start;
+            return p;
+        }
+
+        return pos + d0.len;
+    }
+
     fn encodeBpeChunk(self: *Tokenizer, piece: []const u8, out: []u32, out_len: *usize) Error!void {
         if (piece.len == 0) return;
+
+        // Llama-3 (`ignore_merges = true`): check exact byte-encoded whole piece in vocab first.
+        if (self.ignore_merges and piece.len <= 256) {
+            var enc_buf: [512]u8 = undefined;
+            var enc_len: usize = 0;
+            var tmp: [4]u8 = undefined;
+            for (piece) |b| {
+                const s = encodeUtf8Cp(gpt2_tables.byte_to_cp[b], &tmp);
+                @memcpy(enc_buf[enc_len .. enc_len + s.len], s);
+                enc_len += s.len;
+            }
+            if (self.findToken(enc_buf[0..enc_len])) |whole_id| {
+                if (out_len.* + 1 > out.len) return error.OutputTooSmall;
+                out[out_len.*] = whole_id;
+                out_len.* += 1;
+                return;
+            }
+        }
+
         const n0 = piece.len;
         for (piece, 0..) |b, i| self.work_ids[i] = self.byte_tok_id[b];
 
@@ -532,17 +694,57 @@ pub const Tokenizer = struct {
         out_len.* += n;
     }
 
-    fn encodeNormal(self: *Tokenizer, text: []const u8, out: []u32, out_len: *usize) Error!void {
+    fn encodePieceBounded(self: *Tokenizer, piece: []const u8, out: []u32, out_len: *usize) Error!void {
+        var seg = piece;
+        while (seg.len > BPE_WORK_CAP) {
+            try self.encodeBpeChunk(seg[0..BPE_WORK_CAP], out, out_len);
+            seg = seg[BPE_WORK_CAP..];
+        }
+        try self.encodeBpeChunk(seg, out, out_len);
+    }
+
+    fn encodeGpt2Span(self: *Tokenizer, text: []const u8, out: []u32, out_len: *usize) Error!void {
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = nextPiece(text, pos);
-            var seg = text[pos..end];
-            while (seg.len > BPE_WORK_CAP) {
-                try self.encodeBpeChunk(seg[0..BPE_WORK_CAP], out, out_len);
-                seg = seg[BPE_WORK_CAP..];
-            }
-            try self.encodeBpeChunk(seg, out, out_len);
+            const end = nextPieceGpt2(text, pos);
+            try self.encodePieceBounded(text[pos..end], out, out_len);
             pos = end;
+        }
+    }
+
+    fn encodeNormal(self: *Tokenizer, text: []const u8, out: []u32, out_len: *usize) Error!void {
+        switch (self.pre_kind) {
+            .qwen2, .llama3 => {
+                const max_digits: usize = if (self.pre_kind == .llama3) 3 else 1;
+                var pos: usize = 0;
+                while (pos < text.len) {
+                    const end = nextPieceQwenOrLlama3(text, pos, max_digits);
+                    try self.encodePieceBounded(text[pos..end], out, out_len);
+                    pos = end;
+                }
+            },
+            .gpt2 => try self.encodeGpt2Span(text, out, out_len),
+            .smollm => {
+                // Stage 1: isolate each single `\p{N}`; Stage 2: GPT-2 regex on each non-number span.
+                var span_start: usize = 0;
+                var pos: usize = 0;
+                while (pos < text.len) {
+                    const d = decodeUtf8(text[pos..]);
+                    if (uni.isNumber(d.cp)) {
+                        if (pos > span_start) {
+                            try self.encodeGpt2Span(text[span_start..pos], out, out_len);
+                        }
+                        try self.encodePieceBounded(text[pos .. pos + d.len], out, out_len);
+                        pos += d.len;
+                        span_start = pos;
+                    } else {
+                        pos += d.len;
+                    }
+                }
+                if (span_start < text.len) {
+                    try self.encodeGpt2Span(text[span_start..], out, out_len);
+                }
+            },
         }
     }
 
@@ -550,9 +752,13 @@ pub const Tokenizer = struct {
     pub fn encode(self: *Tokenizer, text: []const u8, out: []u32, parse_special: bool) Error!usize {
         var out_len: usize = 0;
         if (self.add_bos) {
-            if (out_len >= out.len) return error.OutputTooSmall;
-            out[out_len] = self.bos_id;
-            out_len += 1;
+            const bos_s = self.tokenBytes(self.bos_id);
+            const already_has_bos = parse_special and bos_s.len > 0 and std.mem.startsWith(u8, text, bos_s);
+            if (!already_has_bos) {
+                if (out_len >= out.len) return error.OutputTooSmall;
+                out[out_len] = self.bos_id;
+                out_len += 1;
+            }
         }
         if (!parse_special or self.special_count == 0) {
             try self.encodeNormal(text, out, &out_len);

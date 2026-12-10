@@ -8,6 +8,9 @@ const math = @import("math.zig");
 
 const BLOCK = 32;
 const BLOCK_BYTES = 34;
+const BLOCK_K = 256;
+const Q4K_BLOCK_BYTES = 144;
+const Q6K_BLOCK_BYTES = 210;
 
 /// Must match `quant.ActBlock` and `simd.S` (40 bytes: f32 d, i32 bias, [32]i8 q).
 pub const ActBlock = extern struct {
@@ -16,8 +19,28 @@ pub const ActBlock = extern struct {
     q: [BLOCK]i8,
 };
 
+/// Must match `simd.S` (320 bytes: +0 f32 d, +32 [256]i8 qs, +288 [16]i16 bsums).
+pub const ActBlockK = extern struct {
+    d: f32,
+    _pad: [7]u32 = [_]u32{0} ** 7,
+    qs: [BLOCK_K]i8,
+    bsums: [BLOCK_K / 16]i16,
+};
+
+comptime {
+    if (@sizeOf(ActBlockK) != 320 or @offsetOf(ActBlockK, "qs") != 32 or @offsetOf(ActBlockK, "bsums") != 288) {
+        @compileError("ActBlockK layout mismatch with simd.S");
+    }
+}
+
 extern fn q8_matvec_rows_avx2(w: [*]const u8, x: [*]const ActBlock, nb: usize, rows: usize, y: [*]f32) void;
 extern fn q8_matvec_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlock, nb: usize, rows: usize, y: [*]f32) void;
+extern fn f16_matvec_rows_avx2(w: [*]const u8, x: [*]const f32, cols: usize, rows: usize, y: [*]f32) void;
+extern fn f16_matvec_rows_avx512(w: [*]const u8, x: [*]const f32, cols: usize, rows: usize, y: [*]f32) void;
+extern fn q4k_matvec_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
+extern fn q4k_matvec_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
+extern fn q6k_matvec_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
+extern fn q6k_matvec_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
 
 fn alignUp(v: usize, a: usize) usize {
     return (v + a - 1) & ~(a - 1);
@@ -114,6 +137,263 @@ fn matvecRows(simd: abi.SimdKind, w: [*]const u8, x: [*]const ActBlock, nb: usiz
     }
 }
 
+/// Quantize f32 activation vector into Q8_K super-blocks (256 elems, exact ggml Q8_K recipe).
+pub fn quantizeRowQ8K(x: []const f32, out: []ActBlockK) void {
+    const v_lo: @Vector(8, i32) = @splat(-128);
+    const v_hi: @Vector(8, i32) = @splat(127);
+    for (0..out.len) |i| {
+        const src = x[i * BLOCK_K ..][0..BLOCK_K];
+        var max_v: f32 = 0.0;
+        var amax: f32 = 0.0;
+        var has_nonfinite = false;
+        for (src) |v| {
+            if (!std.math.isFinite(v)) {
+                has_nonfinite = true;
+                break;
+            }
+            const ax = if (v < 0.0) -v else v;
+            if (ax > amax) {
+                amax = ax;
+                max_v = v;
+            }
+        }
+        if (has_nonfinite or amax == 0.0 or !std.math.isFinite(amax)) {
+            out[i].d = 0.0;
+            @memset(&out[i].qs, 0);
+            @memset(&out[i].bsums, 0);
+            continue;
+        }
+        const iscale: f32 = -127.0 / max_v;
+        out[i].d = 1.0 / iscale;
+        const vis: @Vector(8, f32) = @splat(iscale);
+        var k: usize = 0;
+        while (k < 16) : (k += 1) {
+            const base = k * 16;
+            const v0: @Vector(8, f32) = src[base..][0..8].*;
+            const v1: @Vector(8, f32) = src[base + 8 ..][0..8].*;
+            const q0 = std.math.clamp(asm ("vcvtps2dq %[in], %[out]"
+                : [out] "=x" (-> @Vector(8, i32)),
+                : [in] "x" (v0 * vis),
+            ), v_lo, v_hi);
+            const q1 = std.math.clamp(asm ("vcvtps2dq %[in], %[out]"
+                : [out] "=x" (-> @Vector(8, i32)),
+                : [in] "x" (v1 * vis),
+            ), v_lo, v_hi);
+            inline for (0..8) |j| {
+                out[i].qs[base + j] = @intCast(q0[j]);
+                out[i].qs[base + 8 + j] = @intCast(q1[j]);
+            }
+            const s: i32 = @reduce(.Add, q0 + q1);
+            out[i].bsums[k] = @intCast(s);
+        }
+    }
+}
+
+fn matvecRowsF16Scalar(w: [*]const u8, x: [*]const f32, cols: usize, rows: usize, y: [*]f32) void {
+    const row_bytes = cols * 2;
+    for (0..rows) |r| {
+        const rp = w + r * row_bytes;
+        var acc: f32 = 0.0;
+        for (0..cols) |c| {
+            const h = math.f16ToF32(std.mem.readInt(u16, rp[c * 2 ..][0..2], .little));
+            acc += h * x[c];
+        }
+        y[r] = acc;
+    }
+}
+
+inline fn getScaleMinK4(j: usize, q: [*]const u8) struct { sc: u8, m: u8 } {
+    if (j < 4) {
+        return .{ .sc = q[j] & 63, .m = q[j + 4] & 63 };
+    }
+    return .{
+        .sc = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+        .m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+    };
+}
+
+fn matvecRowsQ4KScalar(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void {
+    const row_bytes = nb * Q4K_BLOCK_BYTES;
+    for (0..rows) |r| {
+        var acc: f32 = 0.0;
+        const rp = w + r * row_bytes;
+        for (0..nb) |b| {
+            const blk = rp + b * Q4K_BLOCK_BYTES;
+            const d = math.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+            const dmin = math.f16ToF32(std.mem.readInt(u16, blk[2..4], .little));
+            const sc_ptr = blk + 4;
+            const qs = blk + 16;
+
+            var min_sum: i32 = 0;
+            for (0..8) |j| {
+                const sm = getScaleMinK4(j, sc_ptr);
+                min_sum += @as(i32, sm.m) * (@as(i32, x[b].bsums[2 * j]) + @as(i32, x[b].bsums[2 * j + 1]));
+            }
+            acc -= (dmin * x[b].d) * @as(f32, @floatFromInt(min_sum));
+
+            var isum: i32 = 0;
+            for (0..4) |g| {
+                const sm0 = getScaleMinK4(2 * g, sc_ptr);
+                const sm1 = getScaleMinK4(2 * g + 1, sc_ptr);
+                var s0: i32 = 0;
+                var s1: i32 = 0;
+                for (0..32) |l| {
+                    const byte = qs[g * 32 + l];
+                    s0 += @as(i32, byte & 0x0F) * @as(i32, x[b].qs[g * 64 + l]);
+                    s1 += @as(i32, byte >> 4) * @as(i32, x[b].qs[g * 64 + 32 + l]);
+                }
+                isum += @as(i32, sm0.sc) * s0 + @as(i32, sm1.sc) * s1;
+            }
+            acc += (d * x[b].d) * @as(f32, @floatFromInt(isum));
+        }
+        y[r] = acc;
+    }
+}
+
+fn matvecRowsQ6KScalar(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void {
+    const row_bytes = nb * Q6K_BLOCK_BYTES;
+    for (0..rows) |r| {
+        var acc: f32 = 0.0;
+        const rp = w + r * row_bytes;
+        for (0..nb) |b| {
+            const blk = rp + b * Q6K_BLOCK_BYTES;
+            const ql_base = blk;
+            const qh_base = blk + 128;
+            const sc_base = blk + 192;
+            const d = math.f16ToF32(std.mem.readInt(u16, blk[208..210], .little));
+
+            var isum: i32 = 0;
+            for (0..2) |half| {
+                const ql = ql_base + half * 64;
+                const qh = qh_base + half * 32;
+                const sc = sc_base + half * 8;
+                const xq = x[b].qs[half * 128 ..];
+                for (0..32) |l| {
+                    const is_off = l / 16;
+                    const q1: i32 = @as(i32, (ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    const q2: i32 = @as(i32, (ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    const q3: i32 = @as(i32, (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    const q4: i32 = @as(i32, (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    isum += @as(i32, @as(i8, @bitCast(sc[is_off + 0]))) * q1 * @as(i32, xq[l + 0]);
+                    isum += @as(i32, @as(i8, @bitCast(sc[is_off + 2]))) * q2 * @as(i32, xq[l + 32]);
+                    isum += @as(i32, @as(i8, @bitCast(sc[is_off + 4]))) * q3 * @as(i32, xq[l + 64]);
+                    isum += @as(i32, @as(i8, @bitCast(sc[is_off + 6]))) * q4 * @as(i32, xq[l + 96]);
+                }
+            }
+            acc += (d * x[b].d) * @as(f32, @floatFromInt(isum));
+        }
+        y[r] = acc;
+    }
+}
+
+fn rowBytesFor(kind: u8, cols: usize) usize {
+    return switch (kind) {
+        @intFromEnum(abi.QuantKind.f16) => cols * 2,
+        @intFromEnum(abi.QuantKind.q8_0) => (cols / BLOCK) * BLOCK_BYTES,
+        @intFromEnum(abi.QuantKind.q4_k) => (cols / BLOCK_K) * Q4K_BLOCK_BYTES,
+        @intFromEnum(abi.QuantKind.q6_k) => (cols / BLOCK_K) * Q6K_BLOCK_BYTES,
+        else => unreachable,
+    };
+}
+
+pub fn matvecRowsTyped(
+    simd: abi.SimdKind,
+    kind: u8,
+    w: [*]const u8,
+    x_f32: [*]const f32,
+    x_q8: [*]const ActBlock,
+    x_q8k: [*]const ActBlockK,
+    cols: usize,
+    rows: usize,
+    y: [*]f32,
+) void {
+    if (rows == 0) return;
+    switch (kind) {
+        @intFromEnum(abi.QuantKind.f16) => switch (simd) {
+            .avx512_vnni => f16_matvec_rows_avx512(w, x_f32, cols, rows, y),
+            .avx2 => f16_matvec_rows_avx2(w, x_f32, cols, rows, y),
+            .scalar => matvecRowsF16Scalar(w, x_f32, cols, rows, y),
+        },
+        @intFromEnum(abi.QuantKind.q8_0) => matvecRows(simd, w, x_q8, cols / BLOCK, rows, y),
+        @intFromEnum(abi.QuantKind.q4_k) => switch (simd) {
+            .avx512_vnni => q4k_matvec_rows_avx512vnni(w, x_q8k, cols / BLOCK_K, rows, y),
+            .avx2 => q4k_matvec_rows_avx2(w, x_q8k, cols / BLOCK_K, rows, y),
+            .scalar => matvecRowsQ4KScalar(w, x_q8k, cols / BLOCK_K, rows, y),
+        },
+        @intFromEnum(abi.QuantKind.q6_k) => switch (simd) {
+            .avx512_vnni => q6k_matvec_rows_avx512vnni(w, x_q8k, cols / BLOCK_K, rows, y),
+            .avx2 => q6k_matvec_rows_avx2(w, x_q8k, cols / BLOCK_K, rows, y),
+            .scalar => matvecRowsQ6KScalar(w, x_q8k, cols / BLOCK_K, rows, y),
+        },
+        else => unreachable,
+    }
+}
+
+/// Dequantize one embedding row of any supported quant type (F16, Q8_0, Q4_K, Q6_K) into f32.
+fn dequantRow(w: [*]const u8, kind: u8, row: usize, cols: usize, out: []f32) void {
+    switch (kind) {
+        @intFromEnum(abi.QuantKind.f16) => {
+            const base = w + row * cols * 2;
+            for (0..cols) |i| out[i] = math.f16ToF32(std.mem.readInt(u16, base[i * 2 ..][0..2], .little));
+        },
+        @intFromEnum(abi.QuantKind.q8_0) => dequantRowQ8(w, row, cols, out),
+        @intFromEnum(abi.QuantKind.q4_k) => {
+            const nb = cols / BLOCK_K;
+            const base = w + row * nb * Q4K_BLOCK_BYTES;
+            for (0..nb) |b| {
+                const blk = base + b * Q4K_BLOCK_BYTES;
+                const d = math.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+                const dmin = math.f16ToF32(std.mem.readInt(u16, blk[2..4], .little));
+                const sc_ptr = blk + 4;
+                const qs = blk + 16;
+                for (0..4) |g| {
+                    const sm0 = getScaleMinK4(2 * g, sc_ptr);
+                    const sm1 = getScaleMinK4(2 * g + 1, sc_ptr);
+                    const d1 = d * @as(f32, @floatFromInt(sm0.sc));
+                    const m1 = dmin * @as(f32, @floatFromInt(sm0.m));
+                    const d2 = d * @as(f32, @floatFromInt(sm1.sc));
+                    const m2 = dmin * @as(f32, @floatFromInt(sm1.m));
+                    const off = b * BLOCK_K + g * 64;
+                    for (0..32) |l| {
+                        const byte = qs[g * 32 + l];
+                        out[off + l] = d1 * @as(f32, @floatFromInt(byte & 0x0F)) - m1;
+                        out[off + 32 + l] = d2 * @as(f32, @floatFromInt(byte >> 4)) - m2;
+                    }
+                }
+            }
+        },
+        @intFromEnum(abi.QuantKind.q6_k) => {
+            const nb = cols / BLOCK_K;
+            const base = w + row * nb * Q6K_BLOCK_BYTES;
+            for (0..nb) |b| {
+                const blk = base + b * Q6K_BLOCK_BYTES;
+                const ql_base = blk;
+                const qh_base = blk + 128;
+                const sc_base = blk + 192;
+                const d = math.f16ToF32(std.mem.readInt(u16, blk[208..210], .little));
+                for (0..2) |half| {
+                    const ql = ql_base + half * 64;
+                    const qh = qh_base + half * 32;
+                    const sc = sc_base + half * 8;
+                    const off = b * BLOCK_K + half * 128;
+                    for (0..32) |l| {
+                        const is_off = l / 16;
+                        const q1: i32 = @as(i32, (ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const q2: i32 = @as(i32, (ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const q3: i32 = @as(i32, (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const q4: i32 = @as(i32, (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        out[off + l + 0] = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc[is_off + 0])))) * @as(f32, @floatFromInt(q1));
+                        out[off + l + 32] = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc[is_off + 2])))) * @as(f32, @floatFromInt(q2));
+                        out[off + l + 64] = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc[is_off + 4])))) * @as(f32, @floatFromInt(q3));
+                        out[off + l + 96] = d * @as(f32, @floatFromInt(@as(i8, @bitCast(sc[is_off + 6])))) * @as(f32, @floatFromInt(q4));
+                    }
+                }
+            }
+        },
+        else => unreachable,
+    }
+}
+
 /// Dequantize one Q8_0 embedding row into f32.
 fn dequantRowQ8(w: [*]const u8, row: usize, cols: usize, out: []f32) void {
     const nb = cols / BLOCK;
@@ -180,6 +460,7 @@ pub const State = struct {
     att: []f32, // [n_head * max_ctx] so attention heads run in parallel safely
     logits: []f32,
     act: []ActBlock,
+    act_k: []ActBlockK,
     inv_freq: []f64, // [head_dim / 2]
 
     // KV cache: [n_layer][n_kv][max_ctx][head_dim] stored as f16 bits (u16)
@@ -203,6 +484,7 @@ pub const State = struct {
         const hd: usize = spec.head_dim;
         const max_act_cols = @max(@max(d, ff), aw);
         const max_act_blocks = max_act_cols / BLOCK;
+        const max_act_k_blocks = @max(max_act_cols / BLOCK_K, 1);
         const att_elems = std.math.mul(usize, spec.n_head, spec.max_ctx) catch return std.math.maxInt(usize);
 
         var off: usize = 0;
@@ -217,6 +499,7 @@ pub const State = struct {
         off = bumpChecked(off, 64, att_elems, @sizeOf(f32)) orelse return std.math.maxInt(usize); // att
         off = bumpChecked(off, 64, spec.vocab, @sizeOf(f32)) orelse return std.math.maxInt(usize); // logits
         off = bumpChecked(off, 64, max_act_blocks, @sizeOf(ActBlock)) orelse return std.math.maxInt(usize); // act
+        off = bumpChecked(off, 64, max_act_k_blocks, @sizeOf(ActBlockK)) orelse return std.math.maxInt(usize); // act_k
         off = bumpChecked(off, 64, hd / 2, @sizeOf(f64)) orelse return std.math.maxInt(usize); // inv_freq
         const total = std.math.add(usize, off, 4095) catch return std.math.maxInt(usize);
         return total & ~@as(usize, 4095);
@@ -267,7 +550,9 @@ pub const State = struct {
         const aw: usize = aw_check;
         const kw: usize = @as(usize, spec.n_kv) * spec.head_dim;
         const hd: usize = spec.head_dim;
-        const max_act_blocks = @max(@max(d, ff), aw) / BLOCK;
+        const max_act_cols = @max(@max(d, ff), aw);
+        const max_act_blocks = max_act_cols / BLOCK;
+        const max_act_k_blocks = @max(max_act_cols / BLOCK_K, 1);
 
         var cur: usize = 0;
         const x = carve(f32, scratch, &cur, d) orelse return false;
@@ -281,13 +566,19 @@ pub const State = struct {
         const att = carve(f32, scratch, &cur, @as(usize, spec.n_head) * spec.max_ctx) orelse return false;
         const logits = carve(f32, scratch, &cur, spec.vocab) orelse return false;
         const act = carve(ActBlock, scratch, &cur, max_act_blocks) orelse return false;
+        const act_k = carve(ActBlockK, scratch, &cur, max_act_k_blocks) orelse return false;
         const inv_freq = carve(f64, scratch, &cur, hd / 2) orelse return false;
 
         const ln_base = math.lnF64(@as(f64, rope_base));
         const hd_f: f64 = @floatFromInt(hd);
         for (0..hd / 2) |i| {
             const exp_arg = -2.0 * @as(f64, @floatFromInt(i)) / hd_f * ln_base;
-            inv_freq[i] = math.expF64(exp_arg);
+            var f = math.expF64(exp_arg);
+            if (spec.rope_freqs) |rf| {
+                const freq_factor: f64 = @as(f64, rf[i]);
+                if (freq_factor > 0.0 and std.math.isFinite(freq_factor)) f /= freq_factor;
+            }
+            inv_freq[i] = f;
         }
 
         const kv_head_elems = @as(usize, spec.max_ctx) * hd;
@@ -311,6 +602,7 @@ pub const State = struct {
             .att = att,
             .logits = logits,
             .act = act,
+            .act_k = act_k,
             .inv_freq = inv_freq,
             .k_cache = kv_u16,
             .v_cache = kv_u16 + total_kv_elems,
@@ -322,11 +614,23 @@ pub const State = struct {
 
     // --- Parallel work descriptors (zero allocation, fixed contiguous chunks -> deterministic) ---
 
+    fn prepareAct(self: *State, src: []const f32, need_q8: bool, need_q8k: bool) void {
+        if (need_q8) quantizeRow(src, self.act[0 .. src.len / BLOCK]);
+        if (need_q8k) quantizeRowQ8K(src, self.act_k[0 .. src.len / BLOCK_K]);
+    }
+
+    fn isKQuant(kind: u8) bool {
+        return kind == @intFromEnum(abi.QuantKind.q4_k) or kind == @intFromEnum(abi.QuantKind.q6_k);
+    }
+
     const MatvecJob = struct {
         simd: abi.SimdKind,
+        kind: u8,
         w: [*]const u8,
-        x: [*]const ActBlock,
-        nb: usize,
+        x_f32: [*]const f32,
+        x_q8: [*]const ActBlock,
+        x_q8k: [*]const ActBlockK,
+        cols: usize,
         rows: usize,
         y: [*]f32,
     };
@@ -336,27 +640,39 @@ pub const State = struct {
         const start = j.rows * idx / count;
         const end = j.rows * (idx + 1) / count;
         if (start >= end) return;
-        const row_bytes = j.nb * BLOCK_BYTES;
-        matvecRows(j.simd, j.w + start * row_bytes, j.x, j.nb, end - start, j.y + start);
+        const rb = rowBytesFor(j.kind, j.cols);
+        matvecRowsTyped(j.simd, j.kind, j.w + start * rb, j.x_f32, j.x_q8, j.x_q8k, j.cols, end - start, j.y + start);
     }
 
-    fn dispatchMatvec(self: *State, w: [*]const u8, cols: usize, rows: usize, y: [*]f32) void {
-        const nb = cols / BLOCK;
-        var job: MatvecJob = .{ .simd = self.simd, .w = w, .x = self.act.ptr, .nb = nb, .rows = rows, .y = y };
+    fn dispatchMatvec(self: *State, w: [*]const u8, kind: u8, src: []const f32, rows: usize, y: [*]f32) void {
+        self.prepareAct(src, kind == @intFromEnum(abi.QuantKind.q8_0), isKQuant(kind));
+        var job: MatvecJob = .{
+            .simd = self.simd,
+            .kind = kind,
+            .w = w,
+            .x_f32 = src.ptr,
+            .x_q8 = self.act.ptr,
+            .x_q8k = self.act_k.ptr,
+            .cols = src.len,
+            .rows = rows,
+            .y = y,
+        };
         if (self.spec.parallel) |par| {
             par(matvecWorker, @intFromPtr(&job));
         } else {
-            matvecRows(self.simd, w, self.act.ptr, nb, rows, y);
+            matvecRowsTyped(self.simd, kind, w, src.ptr, self.act.ptr, self.act_k.ptr, src.len, rows, y);
         }
     }
 
-    /// Fused multi-matrix job (2 or 3 matrices sharing the same quantized activation `x`).
-    /// Cuts 3 barriers (Q, K, V) -> 1 barrier and 2 barriers (gate, up) -> 1 barrier per layer.
+    /// Fused multi-matrix job (Q, K, V sharing one input activation, supporting mixed per-tensor quants).
     const MultiMatvecJob = struct {
         simd: abi.SimdKind,
-        x: [*]const ActBlock,
-        nb: usize,
+        x_f32: [*]const f32,
+        x_q8: [*]const ActBlock,
+        x_q8k: [*]const ActBlockK,
+        cols: usize,
         n_mats: usize,
+        kinds: [3]u8,
         w: [3][*]const u8,
         y: [3][*]f32,
         rows: [3]usize,
@@ -368,7 +684,6 @@ pub const State = struct {
         const g_start = j.total_rows * idx / count;
         const g_end = j.total_rows * (idx + 1) / count;
         if (g_start >= g_end) return;
-        const row_bytes = j.nb * BLOCK_BYTES;
         var base: usize = 0;
         for (0..j.n_mats) |m| {
             const m_end = base + j.rows[m];
@@ -376,7 +691,8 @@ pub const State = struct {
             const hi = @min(g_end, m_end);
             if (lo < hi) {
                 const local_start = lo - base;
-                matvecRows(j.simd, j.w[m] + local_start * row_bytes, j.x, j.nb, hi - lo, j.y[m] + local_start);
+                const rb = rowBytesFor(j.kinds[m], j.cols);
+                matvecRowsTyped(j.simd, j.kinds[m], j.w[m] + local_start * rb, j.x_f32, j.x_q8, j.x_q8k, j.cols, hi - lo, j.y[m] + local_start);
             }
             base = m_end;
         }
@@ -385,12 +701,17 @@ pub const State = struct {
     fn dispatchQkv(self: *State, layer: *const abi.LayerPtrs) void {
         const aw: usize = @as(usize, self.spec.n_head) * self.spec.head_dim;
         const kw: usize = @as(usize, self.spec.n_kv) * self.spec.head_dim;
-        const nb = self.spec.n_embd / BLOCK;
+        const need_q8 = layer.t_wq == 8 or layer.t_wk == 8 or layer.t_wv == 8;
+        const need_k = isKQuant(layer.t_wq) or isKQuant(layer.t_wk) or isKQuant(layer.t_wv);
+        self.prepareAct(self.xb, need_q8, need_k);
         var job: MultiMatvecJob = .{
             .simd = self.simd,
-            .x = self.act.ptr,
-            .nb = nb,
+            .x_f32 = self.xb.ptr,
+            .x_q8 = self.act.ptr,
+            .x_q8k = self.act_k.ptr,
+            .cols = self.spec.n_embd,
             .n_mats = 3,
+            .kinds = .{ layer.t_wq, layer.t_wk, layer.t_wv },
             .w = .{ layer.wq, layer.wk, layer.wv },
             .y = .{ self.q.ptr, self.k.ptr, self.v.ptr },
             .rows = .{ aw, kw, kw },
@@ -404,12 +725,15 @@ pub const State = struct {
     }
 
     /// Fused parallel SwiGLU job: each core computes its contiguous slice of `w_gate` and `w_up`
-    /// and immediately applies `hb[i] = silu(hb[i]) * hb2[i]` while hot in L1d (0-ULP bit-identical,
-    /// 16x speedup on the 86k exp calls/token, zero extra barrier).
+    /// (supporting mixed per-tensor quants) and immediately applies `hb[i] = silu(hb[i]) * hb2[i]` in L1d.
     const GateUpSiluJob = struct {
         simd: abi.SimdKind,
-        x: [*]const ActBlock,
-        nb: usize,
+        t_gate: u8,
+        t_up: u8,
+        x_f32: [*]const f32,
+        x_q8: [*]const ActBlock,
+        x_q8k: [*]const ActBlockK,
+        cols: usize,
         w_gate: [*]const u8,
         w_up: [*]const u8,
         hb: [*]f32,
@@ -423,26 +747,32 @@ pub const State = struct {
         const end = j.ff * (idx + 1) / count;
         if (start >= end) return;
         const rows = end - start;
-        const row_bytes = j.nb * BLOCK_BYTES;
-        matvecRows(j.simd, j.w_gate + start * row_bytes, j.x, j.nb, rows, j.hb + start);
-        matvecRows(j.simd, j.w_up + start * row_bytes, j.x, j.nb, rows, j.hb2 + start);
+        const rb_g = rowBytesFor(j.t_gate, j.cols);
+        const rb_u = rowBytesFor(j.t_up, j.cols);
+        matvecRowsTyped(j.simd, j.t_gate, j.w_gate + start * rb_g, j.x_f32, j.x_q8, j.x_q8k, j.cols, rows, j.hb + start);
+        matvecRowsTyped(j.simd, j.t_up, j.w_up + start * rb_u, j.x_f32, j.x_q8, j.x_q8k, j.cols, rows, j.hb2 + start);
         for (start..end) |i| {
             j.hb[i] = math.silu(j.hb[i]) * j.hb2[i];
         }
     }
 
     fn dispatchGateUpSilu(self: *State, layer: *const abi.LayerPtrs) void {
-        const ff: usize = self.spec.n_ff;
-        const nb = self.spec.n_embd / BLOCK;
+        const need_q8 = layer.t_gate == 8 or layer.t_up == 8;
+        const need_k = isKQuant(layer.t_gate) or isKQuant(layer.t_up);
+        self.prepareAct(self.xb, need_q8, need_k);
         var job: GateUpSiluJob = .{
             .simd = self.simd,
-            .x = self.act.ptr,
-            .nb = nb,
+            .t_gate = layer.t_gate,
+            .t_up = layer.t_up,
+            .x_f32 = self.xb.ptr,
+            .x_q8 = self.act.ptr,
+            .x_q8k = self.act_k.ptr,
+            .cols = self.spec.n_embd,
             .w_gate = layer.w_gate,
             .w_up = layer.w_up,
             .hb = self.hb.ptr,
             .hb2 = self.hb2.ptr,
-            .ff = ff,
+            .ff = self.spec.n_ff,
         };
         if (self.spec.parallel) |par| {
             par(gateUpSiluWorker, @intFromPtr(&job));
@@ -545,29 +875,50 @@ pub const State = struct {
             sin_buf[i] = @floatCast(sc.s);
         }
 
-        // 1. Token embedding lookup (Q8_0 dequant of one row)
-        dequantRowQ8(self.spec.tok_embd, token, d, self.x);
+        // 1. Token embedding lookup (F16, Q8_0, Q4_K, or Q6_K)
+        dequantRow(self.spec.tok_embd, self.spec.t_tok_embd, token, d, self.x);
 
-        // 2. Transformer blocks
+        // 2. Transformer blocks (qwen3, qwen2, llama)
+        const kw = n_kv * hd;
+        const neox = self.spec.rope_neox != 0;
         for (0..self.spec.n_layer) |l| {
             const layer = &self.spec.layers[l];
 
-            // Pre-attention RMSNorm + fused QKV projection
+            // Pre-attention RMSNorm + fused QKV projection + optional QKV bias (qwen2)
             rmsnorm(self.xb, self.x, layer.attn_norm, self.eps);
-            quantizeRow(self.xb, self.act[0 .. d / BLOCK]);
             self.dispatchQkv(layer);
+            if (layer.bq) |bq| {
+                for (0..aw) |i| self.q[i] += bq[i];
+            }
+            if (layer.bk) |bk| {
+                for (0..kw) |i| self.k[i] += bk[i];
+            }
+            if (layer.bv) |bv| {
+                for (0..kw) |i| self.v[i] += bv[i];
+            }
 
-            // Qwen3 per-head Q-norm & K-norm, then NeoX half-split RoPE
+            // Optional per-head Q-norm & K-norm (qwen3), then NeoX (qwen2/qwen3) or interleaved (llama) RoPE
             for (0..n_head) |h| {
                 const qh = self.q[h * hd ..][0..hd];
-                rmsnormInPlace(qh, layer.q_norm, self.eps);
-                for (0..half_hd) |i| {
-                    const x0 = qh[i];
-                    const x1 = qh[i + half_hd];
-                    const c = cos_buf[i];
-                    const s = sin_buf[i];
-                    qh[i] = x0 * c - x1 * s;
-                    qh[i + half_hd] = x0 * s + x1 * c;
+                if (layer.q_norm) |qn| rmsnormInPlace(qh, qn, self.eps);
+                if (neox) {
+                    for (0..half_hd) |i| {
+                        const x0 = qh[i];
+                        const x1 = qh[i + half_hd];
+                        const c = cos_buf[i];
+                        const s = sin_buf[i];
+                        qh[i] = x0 * c - x1 * s;
+                        qh[i + half_hd] = x0 * s + x1 * c;
+                    }
+                } else {
+                    for (0..half_hd) |i| {
+                        const x0 = qh[2 * i];
+                        const x1 = qh[2 * i + 1];
+                        const c = cos_buf[i];
+                        const s = sin_buf[i];
+                        qh[2 * i] = x0 * c - x1 * s;
+                        qh[2 * i + 1] = x0 * s + x1 * c;
+                    }
                 }
             }
             const k_layer = self.k_cache + l * self.kv_layer_elems;
@@ -575,14 +926,25 @@ pub const State = struct {
             for (0..n_kv) |h| {
                 const kh = self.k[h * hd ..][0..hd];
                 const vh = self.v[h * hd ..][0..hd];
-                rmsnormInPlace(kh, layer.k_norm, self.eps);
-                for (0..half_hd) |i| {
-                    const x0 = kh[i];
-                    const x1 = kh[i + half_hd];
-                    const c = cos_buf[i];
-                    const s = sin_buf[i];
-                    kh[i] = x0 * c - x1 * s;
-                    kh[i + half_hd] = x0 * s + x1 * c;
+                if (layer.k_norm) |kn| rmsnormInPlace(kh, kn, self.eps);
+                if (neox) {
+                    for (0..half_hd) |i| {
+                        const x0 = kh[i];
+                        const x1 = kh[i + half_hd];
+                        const c = cos_buf[i];
+                        const s = sin_buf[i];
+                        kh[i] = x0 * c - x1 * s;
+                        kh[i + half_hd] = x0 * s + x1 * c;
+                    }
+                } else {
+                    for (0..half_hd) |i| {
+                        const x0 = kh[2 * i];
+                        const x1 = kh[2 * i + 1];
+                        const c = cos_buf[i];
+                        const s = sin_buf[i];
+                        kh[2 * i] = x0 * c - x1 * s;
+                        kh[2 * i + 1] = x0 * s + x1 * c;
+                    }
                 }
                 // Store into F16 KV cache at [l][h][pos][0..hd]
                 const kt = k_layer + h * self.kv_head_elems + @as(usize, pos) * hd;
@@ -602,24 +964,20 @@ pub const State = struct {
             }
 
             // Attention output projection + residual
-            quantizeRow(self.xb2[0..aw], self.act[0 .. aw / BLOCK]);
-            self.dispatchMatvec(layer.wo, aw, d, self.xb.ptr);
+            self.dispatchMatvec(layer.wo, layer.t_wo, self.xb2[0..aw], d, self.xb.ptr);
             for (0..d) |i| self.x[i] += self.xb[i];
 
             // Pre-FFN RMSNorm + fused parallel SwiGLU (gate + up + silu*up in L1d) + down + residual
             rmsnorm(self.xb, self.x, layer.ffn_norm, self.eps);
-            quantizeRow(self.xb, self.act[0 .. d / BLOCK]);
             self.dispatchGateUpSilu(layer);
-            quantizeRow(self.hb, self.act[0 .. ff / BLOCK]);
-            self.dispatchMatvec(layer.w_down, ff, d, self.xb.ptr);
+            self.dispatchMatvec(layer.w_down, layer.t_down, self.hb[0..ff], d, self.xb.ptr);
             for (0..d) |i| self.x[i] += self.xb[i];
         }
 
         // 3. Final RMSNorm + LM head projection (skipped on non-final prefill tokens)
         if (!compute_logits) return 0;
         rmsnorm(self.xb, self.x, self.spec.out_norm, self.eps);
-        quantizeRow(self.xb, self.act[0 .. d / BLOCK]);
-        self.dispatchMatvec(self.spec.out, d, self.spec.vocab, self.logits.ptr);
+        self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, self.logits.ptr);
 
         // 4. Greedy argmax (strictly greater => lowest ID wins ties, PRD 10.4)
         var best_id: u32 = 0;

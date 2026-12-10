@@ -86,8 +86,6 @@ export fn kmain(mb2_info: u64) callconv(.c) noreturn {
     gdt.registerGuards(&vmm.registerGuard);
     vmm.init(info);
     vmm.selfTest();
-    const gg = model.load(&info);
-    model.selfTest(gg);
 
     const a = (if (info.rsdp) |r| acpi.parse(r) else null) orelse @panic("E_NO_ACPI: no usable RSDP");
     acpi.print(&a);
@@ -95,6 +93,9 @@ export fn kmain(mb2_info: u64) callconv(.c) noreturn {
     clock.readRtcBoot();
     if (!clock.calibrate(a.pm_timer_port, a.pm_timer_32bit)) @panic("E_NO_TSC: PM timer calibration failed");
     clock.print();
+
+    const gg = model.load(&info);
+    model.selfTest(gg);
 
     // Interrupt-driven idle (PRD 0b): arm a single one-shot, HLT, wake on the IRQ.
     lapic.init(a.lapic_addr);

@@ -11,8 +11,8 @@ const DEFAULT_ALIGNMENT = 32;
 
 pub const Error = error{ BadMagic, BadVersion, Truncated, BadValue, TooMany, BadTensor, BadAlignment };
 
-/// ggml tensor types. Only the first three are loadable in v1 (PRD 9).
-pub const TensorType = enum(u32) { f32 = 0, f16 = 1, q8_0 = 8, _ };
+/// ggml tensor types supported in Nixless (PRD sections 9 & M7).
+pub const TensorType = enum(u32) { f32 = 0, f16 = 1, q8_0 = 8, q4_k = 12, q6_k = 14, _ };
 
 pub const ValueType = enum(u32) { u8 = 0, i8, u16, i16, u32, i32, f32, bool, string, array, u64, i64, f64, _ };
 
@@ -38,6 +38,8 @@ pub fn blockInfo(kind: u32) ?struct { elems: u64, bytes: u64 } {
         0 => .{ .elems = 1, .bytes = 4 },
         1 => .{ .elems = 1, .bytes = 2 },
         8 => .{ .elems = 32, .bytes = 34 },
+        12 => .{ .elems = 256, .bytes = 144 },
+        14 => .{ .elems = 256, .bytes = 210 },
         else => null,
     };
 }

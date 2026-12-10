@@ -13,8 +13,8 @@ for kind in "$@"; do
     none)      pat='FATAL E_NO_MODEL'; model=none ;;
     bad-magic) pat='FATAL E_GGUF_BAD: not a GGUF'; model=tests/fixtures/bad-magic.gguf ;;
     truncated) pat='FATAL E_GGUF_BAD: file is truncated'; model=tests/fixtures/truncated.gguf ;;
-    bad-type)  pat='FATAL E_GGUF_TYPE: tensor blk.0.q4k has type Q4_K'; model=tests/fixtures/bad-type.gguf ;;
-    bad-arch)        pat='FATAL E_ARCH_UNSUPPORTED: llama: only qwen3'; model=tests/fixtures/bad-arch.gguf ;;
+    bad-type)  pat='FATAL E_GGUF_TYPE: tensor blk.0.q2k has type Q2_K'; model=tests/fixtures/bad-type.gguf ;;
+    bad-arch)        pat='FATAL E_ARCH_UNSUPPORTED: mamba: supported architectures'; model=tests/fixtures/bad-arch.gguf ;;
     qwen3-no-hparams)   pat='FATAL E_MODEL_KEY: qwen3.block_count'; model=tests/fixtures/qwen3-no-hparams.gguf ;;
     qwen3-bad-shape) pat='FATAL E_MODEL_SHAPE: blk.1.attn_q.weight'; model=tests/fixtures/qwen3-bad-shape.gguf ;;
     qwen3-missing)   pat='FATAL E_MODEL_MISSING: blk.1.ffn_down.weight'; model=tests/fixtures/qwen3-missing.gguf ;;

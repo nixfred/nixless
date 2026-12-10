@@ -13,18 +13,43 @@ pub const SimdKind = enum(u32) {
     avx512_vnni = 2,
 };
 
+pub const ArchKind = enum(u32) {
+    qwen3 = 0,
+    qwen2 = 1,
+    llama = 2,
+};
+
+/// Weight matrix quantization types (numeric values match GGUF ggml_type directly).
+pub const QuantKind = enum(u8) {
+    f16 = 1,
+    q8_0 = 8,
+    q4_k = 12,
+    q6_k = 14,
+};
+
 pub const LayerPtrs = extern struct {
     attn_norm: [*]align(1) const f32,
     wq: [*]const u8,
     wk: [*]const u8,
     wv: [*]const u8,
-    q_norm: [*]align(1) const f32,
-    k_norm: [*]align(1) const f32,
+    bq: ?[*]align(1) const f32 = null,
+    bk: ?[*]align(1) const f32 = null,
+    bv: ?[*]align(1) const f32 = null,
+    q_norm: ?[*]align(1) const f32 = null,
+    k_norm: ?[*]align(1) const f32 = null,
     wo: [*]const u8,
     ffn_norm: [*]align(1) const f32,
     w_gate: [*]const u8,
     w_up: [*]const u8,
     w_down: [*]const u8,
+    t_wq: u8 = @intFromEnum(QuantKind.q8_0),
+    t_wk: u8 = @intFromEnum(QuantKind.q8_0),
+    t_wv: u8 = @intFromEnum(QuantKind.q8_0),
+    t_wo: u8 = @intFromEnum(QuantKind.q8_0),
+    t_gate: u8 = @intFromEnum(QuantKind.q8_0),
+    t_up: u8 = @intFromEnum(QuantKind.q8_0),
+    t_down: u8 = @intFromEnum(QuantKind.q8_0),
+    _pad: u8 = 0,
 };
 
 pub const Spec = extern struct {
@@ -39,10 +64,16 @@ pub const Spec = extern struct {
     rope_base_bits: u32,
     eps_bits: u32,
     simd_kind: u32,
-    _pad: u32 = 0,
+    arch_kind: u32 = @intFromEnum(ArchKind.qwen3),
+    /// 1 = NeoX half-split RoPE (qwen2/qwen3), 0 = interleaved pairs (llama).
+    rope_neox: u32 = 1,
+    t_tok_embd: u8 = @intFromEnum(QuantKind.q8_0),
+    t_out: u8 = @intFromEnum(QuantKind.q8_0),
+    _pad2: [2]u8 = .{ 0, 0 },
     tok_embd: [*]const u8,
     out_norm: [*]align(1) const f32,
     out: [*]const u8,
+    rope_freqs: ?[*]align(1) const f32 = null,
     layers: [*]const LayerPtrs,
     parallel: ?ParallelFn,
 };

@@ -37,10 +37,10 @@ test "the mini model passes and the config reads back" {
     try std.testing.expect(weights.weight_bytes > 100_000);
 }
 
-test "a file that is not qwen3 is refused as an unsupported architecture" {
+test "an unsupported architecture is refused" {
     const p = try check(@embedFile("bad-arch.gguf"));
     try std.testing.expectEqualStrings("E_ARCH_UNSUPPORTED", p.code);
-    try std.testing.expectEqualStrings("llama", p.subject);
+    try std.testing.expectEqualStrings("mamba", p.subject);
 }
 
 test "missing hyperparameter keys name the first one missing" {

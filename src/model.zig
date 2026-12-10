@@ -8,13 +8,16 @@ const qwen3 = @import("qwen3.zig");
 const quant = @import("quant.zig");
 const serial = @import("serial.zig");
 const std = @import("std");
+const virtio_blk = @import("virtio_blk.zig");
 
 var model: gguf.Model = undefined;
 
-/// The qwen3 weights and hyperparameters, valid when `have_qwen` is set (any file
-/// that is not the test fixture must be a qwen3 or the kernel stops at load).
+/// The loaded model weights and hyperparameters, valid when `have_qwen` is set (any file
+/// that is not the test fixture must be a supported model or the kernel stops at load).
 pub var qwen: qwen3.Weights = undefined;
 pub var have_qwen = false;
+pub var load_ms: u64 = 0;
+pub var source_name: []const u8 = "module";
 
 pub fn fatal(code: []const u8, detail: []const u8) noreturn {
     serial.write("nixless: FATAL ");
@@ -37,14 +40,24 @@ fn parseError(e: gguf.Error) []const u8 {
     };
 }
 
-/// Load and validate the model module. Returns the parsed model.
+/// Load and validate the model from Multiboot2 module or VirtIO-blk raw disk.
 pub fn load(info: *const mb2.Info) *const gguf.Model {
-    if (info.module_count == 0) fatal("E_NO_MODEL", "no boot module (module2 in grub.cfg)");
-    var m = info.modules[0];
-    for (info.modules[0..info.module_count]) |c| {
-        if (std.mem.eql(u8, c.cmdline, "model")) m = c;
+    var file: []const u8 = undefined;
+    if (info.module_count > 0) {
+        var m = info.modules[0];
+        for (info.modules[0..info.module_count]) |c| {
+            if (std.mem.eql(u8, c.cmdline, "model")) m = c;
+        }
+        file = @as([*]const u8, @ptrFromInt(m.start))[0 .. m.end - m.start];
+        load_ms = 0;
+        source_name = "module";
+    } else if (virtio_blk.loadModel()) |res| {
+        file = res.data;
+        load_ms = res.load_ms;
+        source_name = "virtio-blk";
+    } else {
+        fatal("E_NO_MODEL", "no boot module and no virtio-blk model disk");
     }
-    const file: []const u8 = @as([*]const u8, @ptrFromInt(m.start))[0 .. m.end - m.start];
     gguf.parse(file, &model) catch |e| fatal("E_GGUF_BAD", parseError(e));
     if (gguf.firstUnsupported(&model)) |t| {
         serial.write("nixless: FATAL E_GGUF_TYPE: tensor ");

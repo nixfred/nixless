@@ -8,6 +8,8 @@ const vmm = @import("vmm.zig");
 pub const VIRTIO_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_NET_TRANSITIONAL: u16 = 0x1000;
 pub const VIRTIO_NET_MODERN: u16 = 0x1041;
+pub const VIRTIO_BLK_TRANSITIONAL: u16 = 0x1001;
+pub const VIRTIO_BLK_MODERN: u16 = 0x1042;
 
 pub const CAP_ID_VENDOR: u8 = 0x09;
 pub const CAP_ID_MSIX: u8 = 0x11;
@@ -103,8 +105,7 @@ pub fn readBar(d: Device, idx: u8, map_len: u64) ?Bar {
     return .{ .addr = addr, .is_io = false, .is_64 = is_64 };
 }
 
-/// Find the first VirtIO 1.x network device (`0x1041` modern or `0x1000` transitional with modern caps).
-pub fn findVirtioNet() ?Device {
+fn findVirtio(modern_id: u16, transitional_id: u16) ?Device {
     var bus: u16 = 0;
     while (bus <= max_bus) : (bus += 1) {
         const b: u8 = @intCast(bus);
@@ -122,13 +123,23 @@ pub fn findVirtioNet() ?Device {
                 if (id == 0xFFFF_FFFF) continue;
                 const vendor: u16 = @truncate(id);
                 const device: u16 = @truncate(id >> 16);
-                if (vendor == VIRTIO_VENDOR and (device == VIRTIO_NET_MODERN or device == VIRTIO_NET_TRANSITIONAL)) {
+                if (vendor == VIRTIO_VENDOR and (device == modern_id or device == transitional_id)) {
                     return .{ .bus = b, .dev = dev, .func = f, .vendor = vendor, .device = device };
                 }
             }
         }
     }
     return null;
+}
+
+/// Find the first VirtIO 1.x network device (`0x1041` modern or `0x1000` transitional with modern caps).
+pub fn findVirtioNet() ?Device {
+    return findVirtio(VIRTIO_NET_MODERN, VIRTIO_NET_TRANSITIONAL);
+}
+
+/// Find the first VirtIO 1.x block device (`0x1042` modern or `0x1001` transitional with modern caps).
+pub fn findVirtioBlk() ?Device {
+    return findVirtio(VIRTIO_BLK_MODERN, VIRTIO_BLK_TRANSITIONAL);
 }
 
 /// Program MSI-X entries `0..count-1` to deliver `vector` to LAPIC `dest_apic_id` and enable MSI-X.

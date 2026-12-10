@@ -173,7 +173,13 @@ fn buildHealthBody() []const u8 {
     var w = http.BufWriter.init(&imm_body_buf);
     w.str("{\"status\":\"ok\",\"model\":");
     w.jsonStr(infer.modelName());
-    w.str(",\"arch\":\"qwen3\",\"quant\":\"Q8_0\",\"ctx\":");
+    w.str(",\"arch\":");
+    w.jsonStr(infer.archName());
+    w.str(",\"quant\":");
+    w.jsonStr(infer.quantName());
+    w.str(",\"model_source\":");
+    w.jsonStr(model.source_name);
+    w.str(",\"ctx\":");
     w.dec(infer.active_ctx);
     w.str(",\"model_bytes\":");
     w.dec(infer.model_bytes);
@@ -449,7 +455,7 @@ fn handleQueuedInfer(item: QueueItem) void {
     var params: http.ApiParams = .{};
     const body = c.rxData()[item.body_off .. item.body_off + item.body_len];
     const parsed_ok = if (item.is_chat)
-        http.parseChatBody(body, &prompt_buf, &params)
+        http.parseChatBodyEx(body, &prompt_buf, &params, infer.chatFormat())
     else
         http.parseCompletionsBody(body, &prompt_buf, &params);
     // Consume the HTTP request bytes right after copying/parsing prompt so rx_buf is clean for keep-alive.
@@ -636,7 +642,11 @@ fn announceReady() void {
 
     serial.write("nixless ready model=");
     serial.write(infer.modelName());
-    serial.write(" arch=qwen3 quant=Q8_0 ip=");
+    serial.write(" arch=");
+    serial.write(infer.archName());
+    serial.write(" quant=");
+    serial.write(infer.quantName());
+    serial.write(" ip=");
     serial.write(ip_txt);
     serial.write(" port=");
     serial.dec(net.LISTEN_PORT);

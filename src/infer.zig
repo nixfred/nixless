@@ -77,10 +77,35 @@ pub var engine_scratch_bytes: usize = 0;
 pub var model_load_ms: u64 = 0;
 
 // Golden prompt verified 64/64 identical to default llama.cpp (F16 KV + flash attn) and F32 KV.
-const GOLDEN_PROMPT = "<|im_start|>user\nWhat is the Fibonacci sequence? Write the first 12 numbers and the recurrence relation.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+const GOLDEN_PROMPT_QWEN3 = "<|im_start|>user\nWhat is the Fibonacci sequence? Write the first 12 numbers and the recurrence relation.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+const GOLDEN_PROMPT_CHATML = "<|im_start|>user\nWhat is the Fibonacci sequence? Write the first 12 numbers and the recurrence relation.<|im_end|>\n<|im_start|>assistant\n";
+const GOLDEN_PROMPT_LLAMA3 = "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nWhat is the Fibonacci sequence? Write the first 12 numbers and the recurrence relation.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
 
 pub fn modelName() []const u8 {
-    return if (model_name_len > 0) model_name_buf[0..model_name_len] else "qwen3";
+    return if (model_name_len > 0) model_name_buf[0..model_name_len] else archName();
+}
+
+pub fn archName() []const u8 {
+    return if (model.have_qwen) model.qwen.cfg.archName() else "unknown";
+}
+
+pub fn quantName() []const u8 {
+    return if (model.have_qwen) gguf.typeName(model.qwen.cfg.primary_quant) else "unknown";
+}
+
+pub fn chatFormat() http.ChatFormat {
+    if (!model.have_qwen) return .qwen3;
+    if (model.qwen.cfg.arch == .qwen3) return .qwen3;
+    if (have_tok and tok.findToken("<|start_header_id|>") != null) return .llama3;
+    return .chatml;
+}
+
+fn goldenPrompt() []const u8 {
+    return switch (chatFormat()) {
+        .qwen3 => GOLDEN_PROMPT_QWEN3,
+        .chatml => GOLDEN_PROMPT_CHATML,
+        .llama3 => GOLDEN_PROMPT_LLAMA3,
+    };
 }
 
 pub fn kvTokensUsed() usize {
@@ -181,6 +206,7 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
         serial.write("\n");
     }
     model_bytes = gg.file.len;
+    model_load_ms = model.load_ms;
     if (gg.findString("general.name")) |nm| {
         const n = @min(nm.len, model_name_buf.len);
         @memcpy(model_name_buf[0..n], nm[0..n]);
@@ -209,13 +235,23 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
             .wq = gg.bytes(l.wq).ptr,
             .wk = gg.bytes(l.wk).ptr,
             .wv = gg.bytes(l.wv).ptr,
-            .q_norm = @ptrCast(gg.bytes(l.q_norm).ptr),
-            .k_norm = @ptrCast(gg.bytes(l.k_norm).ptr),
+            .bq = if (l.bq) |t| @ptrCast(gg.bytes(t).ptr) else null,
+            .bk = if (l.bk) |t| @ptrCast(gg.bytes(t).ptr) else null,
+            .bv = if (l.bv) |t| @ptrCast(gg.bytes(t).ptr) else null,
+            .q_norm = if (l.q_norm) |t| @ptrCast(gg.bytes(t).ptr) else null,
+            .k_norm = if (l.k_norm) |t| @ptrCast(gg.bytes(t).ptr) else null,
             .wo = gg.bytes(l.wo).ptr,
             .ffn_norm = @ptrCast(gg.bytes(l.ffn_norm).ptr),
             .w_gate = gg.bytes(l.w_gate).ptr,
             .w_up = gg.bytes(l.w_up).ptr,
             .w_down = gg.bytes(l.w_down).ptr,
+            .t_wq = @intCast(l.wq.kind),
+            .t_wk = @intCast(l.wk.kind),
+            .t_wv = @intCast(l.wv.kind),
+            .t_wo = @intCast(l.wo.kind),
+            .t_gate = @intCast(l.w_gate.kind),
+            .t_up = @intCast(l.w_up.kind),
+            .t_down = @intCast(l.w_down.kind),
         };
     }
 
@@ -232,9 +268,14 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
         .rope_base_bits = @bitCast(c.rope_base),
         .eps_bits = @bitCast(c.eps),
         .simd_kind = @intFromEnum(active_simd),
+        .arch_kind = @intFromEnum(c.arch),
+        .rope_neox = if (c.rope_neox) 1 else 0,
+        .t_tok_embd = @intCast(w.tok_embd.kind),
+        .t_out = @intCast(w.out.kind),
         .tok_embd = gg.bytes(w.tok_embd).ptr,
         .out_norm = @ptrCast(gg.bytes(w.out_norm).ptr),
         .out = gg.bytes(w.out).ptr,
+        .rope_freqs = if (w.rope_freqs) |rf| @ptrCast(gg.bytes(rf).ptr) else null,
         .layers = &layer_ptrs,
         .parallel = smp.runParallel,
     };
@@ -261,7 +302,13 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
 
     engine_ready = true;
     ready_ms = clock.uptimeUs() / 1000;
-    serial.write("engine: qwen3 ready in ");
+    serial.write("engine: ");
+    serial.write(archName());
+    serial.write(" (");
+    serial.write(quantName());
+    serial.write(", ");
+    serial.write(model.source_name);
+    serial.write(") ready in ");
     serial.dec(ready_ms);
     serial.write(" ms, simd ");
     serial.write(simdName(active_simd));
@@ -292,7 +339,7 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
 /// PRD Section 15 benchmark: exact 34 prompt tokens, 64 greedy decode tokens, 3 runs (cold KV each run).
 pub fn runBenchSuite() void {
     if (!engine_ready or !have_tok) return;
-    const raw_prompt = tok.encode(GOLDEN_PROMPT, &prompt_ids, true) catch return;
+    const raw_prompt = tok.encode(goldenPrompt(), &prompt_ids, true) catch return;
     if (raw_prompt == 0 or raw_prompt + 64 > active_ctx) return;
     // Pad or trim to exact 34 prompt tokens (matching `llama-bench -p 34 -n 64` in PRD section 15).
     var n_prompt: usize = raw_prompt;
@@ -359,7 +406,7 @@ pub fn runBenchSuite() void {
 /// Serial M3 golden 64-token self-test (run at boot when no network server is taking over).
 pub fn runSerialDemo() void {
     if (!engine_ready or !have_tok) return;
-    const n_prompt = tok.encode(GOLDEN_PROMPT, &prompt_ids, true) catch model.fatal("E_TOKENIZER", "prompt encode failed");
+    const n_prompt = tok.encode(goldenPrompt(), &prompt_ids, true) catch model.fatal("E_TOKENIZER", "prompt encode failed");
     if (n_prompt == 0 or n_prompt >= active_ctx) model.fatal("E_OOM", "prompt length exceeds max_ctx");
     serial.write("infer: prefill ");
     serial.dec(n_prompt);
@@ -442,9 +489,12 @@ pub const GenResult = struct {
 fn isStopToken(id: u32) bool {
     if (id == tok.eos_id) return true;
     const kind = tok.tokenKind(id);
-    if (kind == @intFromEnum(tokenizer.TokenKind.control)) {
+    if (kind == @intFromEnum(tokenizer.TokenKind.control) or kind == @intFromEnum(tokenizer.TokenKind.user_defined)) {
         const s = tok.tokenBytes(id);
-        if (std.mem.eql(u8, s, "<|im_end|>") or std.mem.eql(u8, s, "<|endoftext|>") or std.mem.eql(u8, s, "<|eot_id|>")) return true;
+        if (std.mem.eql(u8, s, "<|im_end|>") or
+            std.mem.eql(u8, s, "<|endoftext|>") or
+            std.mem.eql(u8, s, "<|eot_id|>") or
+            std.mem.eql(u8, s, "<|end_of_text|>")) return true;
     }
     return false;
 }

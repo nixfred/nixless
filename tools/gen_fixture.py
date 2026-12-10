@@ -90,7 +90,7 @@ fx = out.parent
 
 t = GGUFWriter(str(fx / "bad-type.gguf"), "nixless-test")
 t.add_name("bad-type")
-t.add_tensor("blk.0.q4k", np.zeros((1, 144), dtype=np.uint8), raw_dtype=Q.Q4_K)
+t.add_tensor("blk.0.q2k", np.zeros((1, 84), dtype=np.uint8), raw_dtype=Q.Q2_K)
 t.write_header_to_file()
 t.write_kv_data_to_file()
 t.write_tensors_to_file()
@@ -160,6 +160,6 @@ def write_mini_qwen3(path, *, arch="qwen3", drop=None, widen=None, tensors=True,
 write_mini_qwen3(fx / "mini-qwen3.gguf")
 write_mini_qwen3(fx / "qwen3-bad-shape.gguf", widen=("blk.1.attn_q.weight", 32))
 write_mini_qwen3(fx / "qwen3-missing.gguf", drop="blk.1.ffn_down.weight")
-write_mini_qwen3(fx / "bad-arch.gguf", arch="llama", tensors=False)
+write_mini_qwen3(fx / "bad-arch.gguf", arch="mamba", tensors=False)
 write_mini_qwen3(fx / "qwen3-no-hparams.gguf", keys=False, tensors=False)
 print("wrote mini-qwen3 fixtures", file=sys.stderr)

@@ -1,21 +1,17 @@
-//! Qwen3 hyperparameters and tensor inventory (PRD section 9, M3 step a).
-//! Reads the architecture's keys from the GGUF, finds every tensor the forward
-//! pass will touch, and checks type and shape, so the engine never meets a
-//! surprise. A mismatch comes back as a `Problem` with a stable code and the
-//! name of the key or tensor, never as a fault later.
-//!
-//! Shape convention (GGUF): `ne[0]` is the input width (columns of the weight
-//! matrix), `ne[1]` the output width (rows). Matrices are Q8_0, norms are F32.
-//! Attention width `n_head * head_dim` need not equal `n_embd` (0.6B: 2048 vs 1024).
+//! Multi-architecture model hyperparameters and tensor inventory (PRD sections 9 & M7).
+//! Validates `qwen3`, `qwen2`, and `llama` (Llama 3.x / SmolLM2) GGUF files with F32 norms/biases
+//! and mixed F16 / Q8_0 / Q4_K / Q6_K weight matrices before the engine touches a single pointer.
+//! Every mismatch returns a `Problem` with a stable FATAL code naming the exact key or tensor.
 const std = @import("std");
+const abi = @import("engine_abi.zig");
 const gguf = @import("gguf.zig");
 const serial = @import("serial.zig");
 
-pub const MAX_LAYERS = 64;
+pub const MAX_LAYERS = abi.MAX_LAYERS;
 const F32 = 0;
-const Q8_0 = 8;
 
 pub const Config = struct {
+    arch: abi.ArchKind,
     n_layer: u32,
     n_embd: u32,
     n_ff: u32,
@@ -28,12 +24,27 @@ pub const Config = struct {
     eps: f32,
     /// Output head shares token_embd (no output.weight in the file).
     tied: bool,
+    /// NeoX half-split RoPE (qwen2/qwen3) vs interleaved pairs (llama).
+    rope_neox: bool,
+    /// Per-head Q/K RMSNorm (qwen3).
+    has_qk_norm: bool,
+    /// Q/K/V projection biases (qwen2; optional on llama).
+    has_qkv_bias: bool,
+    /// Primary weight matrix quant type (for ready line / /health reporting).
+    primary_quant: u32,
 
     pub fn attnWidth(c: Config) u32 {
         return c.n_head * c.head_dim;
     }
     pub fn kvWidth(c: Config) u32 {
         return c.n_kv * c.head_dim;
+    }
+    pub fn archName(c: Config) []const u8 {
+        return switch (c.arch) {
+            .qwen3 => "qwen3",
+            .qwen2 => "qwen2",
+            .llama => "llama",
+        };
     }
 };
 
@@ -42,8 +53,11 @@ pub const Layer = struct {
     wq: *const gguf.Tensor,
     wk: *const gguf.Tensor,
     wv: *const gguf.Tensor,
-    q_norm: *const gguf.Tensor,
-    k_norm: *const gguf.Tensor,
+    bq: ?*const gguf.Tensor = null,
+    bk: ?*const gguf.Tensor = null,
+    bv: ?*const gguf.Tensor = null,
+    q_norm: ?*const gguf.Tensor = null,
+    k_norm: ?*const gguf.Tensor = null,
     wo: *const gguf.Tensor,
     ffn_norm: *const gguf.Tensor,
     w_gate: *const gguf.Tensor,
@@ -55,22 +69,23 @@ pub const Weights = struct {
     cfg: Config,
     tok_embd: *const gguf.Tensor,
     out_norm: *const gguf.Tensor,
-    /// The output projection: output.weight, or token_embd when tied.
+    /// Output projection: output.weight, or token_embd when tied.
     out: *const gguf.Tensor,
+    /// Optional Llama 3.1/3.2 per-pair RoPE frequency scaling tensor (`rope_freqs.weight`).
+    rope_freqs: ?*const gguf.Tensor = null,
     layers: [MAX_LAYERS]Layer,
     /// Total bytes of every tensor in the file.
     weight_bytes: u64,
 };
 
 /// Why a model was refused. `code` is the stable FATAL code; `subject` is the
-/// key or tensor name; `what` says what is wrong. All text lives in `buf` or in
-/// string literals, so the Problem can be printed after the call returns.
+/// key or tensor name; `what` says what is wrong.
 pub const Problem = struct {
     code: []const u8 = "",
     subject: []const u8 = "",
     what: []const u8 = "",
     buf: [160]u8 = undefined,
-    name: [48]u8 = undefined,
+    name: [64]u8 = undefined,
 
     fn set(p: *Problem, code: []const u8, subject: []const u8, what: []const u8) error{Invalid} {
         p.code = code;
@@ -86,39 +101,53 @@ pub const Problem = struct {
     }
 };
 
-// Sanity ceilings: the engine's static buffers are sized from these.
 const MAX_EMBD = 8192;
 const MAX_FF = 32768;
 const MAX_HEAD = 128;
 const MAX_HEAD_DIM = 256;
 const MAX_VOCAB = 1 << 20;
 
-fn key(m: *const gguf.Model, p: *Problem, comptime name: []const u8) error{Invalid}!u32 {
-    const v = m.findUint("qwen3." ++ name) orelse return p.set("E_MODEL_KEY", "qwen3." ++ name, "missing or not an unsigned integer");
-    if (v == 0 or v > std.math.maxInt(u32)) return p.set("E_MODEL_KEY", "qwen3." ++ name, "out of range");
+fn keyName(buf: []u8, prefix: []const u8, suffix: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}.{s}", .{ prefix, suffix }) catch unreachable;
+}
+
+fn keyReq(m: *const gguf.Model, p: *Problem, prefix: []const u8, suffix: []const u8) error{Invalid}!u32 {
+    var kb: [64]u8 = undefined;
+    const full = keyName(&kb, prefix, suffix);
+    const v = m.findUint(full) orelse return p.set("E_MODEL_KEY", full, "missing or not an unsigned integer");
+    if (v == 0 or v > std.math.maxInt(u32)) return p.set("E_MODEL_KEY", full, "out of range");
     return @intCast(v);
 }
 
-fn keyFloat(m: *const gguf.Model, p: *Problem, comptime name: []const u8) error{Invalid}!f32 {
-    const v = m.find("qwen3." ++ name) orelse return p.set("E_MODEL_KEY", "qwen3." ++ name, "missing");
+fn keyOpt(m: *const gguf.Model, p: *Problem, prefix: []const u8, suffix: []const u8, default_val: u32) error{Invalid}!u32 {
+    var kb: [64]u8 = undefined;
+    const full = keyName(&kb, prefix, suffix);
+    if (m.find(full) == null) return default_val;
+    const v = m.findUint(full) orelse return p.set("E_MODEL_KEY", full, "not an unsigned integer");
+    if (v == 0 or v > std.math.maxInt(u32)) return p.set("E_MODEL_KEY", full, "out of range");
+    return @intCast(v);
+}
+
+fn keyFloatOpt(m: *const gguf.Model, p: *Problem, prefix: []const u8, suffix: []const u8, default_opt: ?f32) error{Invalid}!f32 {
+    var kb: [64]u8 = undefined;
+    const full = keyName(&kb, prefix, suffix);
+    const v = m.find(full) orelse {
+        if (default_opt) |dv| return dv;
+        return p.set("E_MODEL_KEY", full, "missing");
+    };
     const f: f64 = switch (v) {
         .float => |x| x,
-        else => return p.set("E_MODEL_KEY", "qwen3." ++ name, "not a float"),
+        else => return p.set("E_MODEL_KEY", full, "not a float"),
     };
-    if (!(f > 0) or f > 1e12) return p.set("E_MODEL_KEY", "qwen3." ++ name, "out of range");
+    if (!(f > 0) or f > 1e12) return p.set("E_MODEL_KEY", full, "out of range");
     return @floatCast(f);
 }
 
-fn typeLetters(kind: u32) []const u8 {
-    return gguf.typeName(kind);
+fn isWeightKind(kind: u32) bool {
+    return kind == 1 or kind == 8 or kind == 12 or kind == 14; // F16, Q8_0, Q4_K, Q6_K
 }
 
-/// Find `name` and check it is a `kind` tensor with exactly these dimensions.
-fn want(m: *const gguf.Model, p: *Problem, name: []const u8, kind: u32, dims: []const u64) error{Invalid}!*const gguf.Tensor {
-    const t = m.tensor(name) orelse return p.set("E_MODEL_MISSING", name, "tensor not found");
-    if (t.kind != kind) {
-        return p.setFmt("E_MODEL_SHAPE", name, "type {s}, expected {s}", .{ typeLetters(t.kind), typeLetters(kind) });
-    }
+fn checkDims(t: *const gguf.Tensor, p: *Problem, name: []const u8, dims: []const u64) error{Invalid}!void {
     var ok = t.n_dims == dims.len;
     if (ok) {
         for (dims, 0..) |d, i| {
@@ -131,6 +160,35 @@ fn want(m: *const gguf.Model, p: *Problem, name: []const u8, kind: u32, dims: []
         }
         return p.setFmt("E_MODEL_SHAPE", name, "{d} dims, ne {d} x {d}; expected {d} x {d}", .{ t.n_dims, t.ne[0], t.ne[1], dims[0], dims[1] });
     }
+}
+
+/// Find `name` and check it is an F32 vector with exact `dims`.
+fn wantF32(m: *const gguf.Model, p: *Problem, name: []const u8, dims: []const u64) error{Invalid}!*const gguf.Tensor {
+    const t = m.tensor(name) orelse return p.set("E_MODEL_MISSING", name, "tensor not found");
+    if (t.kind != F32) {
+        return p.setFmt("E_MODEL_SHAPE", name, "type {s}, expected F32", .{gguf.typeName(t.kind)});
+    }
+    try checkDims(t, p, name, dims);
+    return t;
+}
+
+/// Find `name` and check it is a supported weight matrix (F16, Q8_0, Q4_K, Q6_K) with exact `dims`
+/// and block-aligned `ne[0]`.
+fn wantWeight(m: *const gguf.Model, p: *Problem, name: []const u8, dims: []const u64) error{Invalid}!*const gguf.Tensor {
+    const t = m.tensor(name) orelse return p.set("E_MODEL_MISSING", name, "tensor not found");
+    if (!isWeightKind(t.kind)) {
+        return p.setFmt("E_MODEL_SHAPE", name, "type {s}, expected F16/Q8_0/Q4_K/Q6_K", .{gguf.typeName(t.kind)});
+    }
+    try checkDims(t, p, name, dims);
+    const blk_align: u64 = switch (t.kind) {
+        1 => 16,
+        8 => 32,
+        12, 14 => 256,
+        else => 1,
+    };
+    if (t.ne[0] % blk_align != 0) {
+        return p.setFmt("E_MODEL_SHAPE", name, "ne0 {d} not a multiple of {s} block size {d}", .{ t.ne[0], gguf.typeName(t.kind), blk_align });
+    }
     return t;
 }
 
@@ -138,83 +196,126 @@ fn layerName(buf: []u8, i: usize, comptime suffix: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "blk.{d}." ++ suffix, .{i}) catch unreachable;
 }
 
-/// Read the hyperparameters and the tensor inventory. On failure `p` says why.
+/// Read hyperparameters and tensor inventory for `qwen3`, `qwen2`, or `llama`. On failure `p` says why.
 pub fn fromModel(m: *const gguf.Model, w: *Weights, p: *Problem) error{Invalid}!void {
-    const arch = m.findString("general.architecture") orelse return p.set("E_ARCH_UNSUPPORTED", "general.architecture", "missing");
-    if (!std.mem.eql(u8, arch, "qwen3")) return p.set("E_ARCH_UNSUPPORTED", arch, "only qwen3 runs in this build");
+    const arch_str = m.findString("general.architecture") orelse return p.set("E_ARCH_UNSUPPORTED", "general.architecture", "missing");
+    const arch: abi.ArchKind = if (std.mem.eql(u8, arch_str, "qwen3"))
+        .qwen3
+    else if (std.mem.eql(u8, arch_str, "qwen2"))
+        .qwen2
+    else if (std.mem.eql(u8, arch_str, "llama"))
+        .llama
+    else
+        return p.set("E_ARCH_UNSUPPORTED", arch_str, "supported architectures: qwen3, qwen2, llama");
 
     var c: Config = undefined;
-    c.n_layer = try key(m, p, "block_count");
-    c.n_embd = try key(m, p, "embedding_length");
-    c.n_ff = try key(m, p, "feed_forward_length");
-    c.n_head = try key(m, p, "attention.head_count");
-    c.n_kv = try key(m, p, "attention.head_count_kv");
-    c.head_dim = try key(m, p, "attention.key_length");
-    c.n_ctx_train = try key(m, p, "context_length");
-    c.rope_base = try keyFloat(m, p, "rope.freq_base");
-    c.eps = try keyFloat(m, p, "attention.layer_norm_rms_epsilon");
-    if ((try key(m, p, "attention.value_length")) != c.head_dim) return p.set("E_MODEL_KEY", "qwen3.attention.value_length", "must equal key_length");
+    c.arch = arch;
+    c.rope_neox = (arch == .qwen3 or arch == .qwen2);
+    c.has_qk_norm = (arch == .qwen3);
 
-    if (c.n_layer > MAX_LAYERS) return p.set("E_MODEL_KEY", "qwen3.block_count", "too many layers for this build");
+    c.n_layer = try keyReq(m, p, arch_str, "block_count");
+    c.n_embd = try keyReq(m, p, arch_str, "embedding_length");
+    c.n_ff = try keyReq(m, p, arch_str, "feed_forward_length");
+    c.n_head = try keyReq(m, p, arch_str, "attention.head_count");
+    c.n_kv = try keyOpt(m, p, arch_str, "attention.head_count_kv", c.n_head);
+    const default_hd = c.n_embd / c.n_head;
+    if (arch == .qwen3) {
+        c.head_dim = try keyReq(m, p, arch_str, "attention.key_length");
+        if ((try keyReq(m, p, arch_str, "attention.value_length")) != c.head_dim)
+            return p.set("E_MODEL_KEY", "qwen3.attention.value_length", "must equal key_length");
+    } else {
+        c.head_dim = try keyOpt(m, p, arch_str, "attention.key_length", default_hd);
+        const v_len = try keyOpt(m, p, arch_str, "attention.value_length", c.head_dim);
+        if (v_len != c.head_dim) return p.set("E_MODEL_KEY", arch_str, "value_length must equal key_length");
+    }
+    c.n_ctx_train = try keyReq(m, p, arch_str, "context_length");
+    c.rope_base = try keyFloatOpt(m, p, arch_str, "rope.freq_base", if (arch == .llama) @as(f32, 10000.0) else null);
+    c.eps = try keyFloatOpt(m, p, arch_str, "attention.layer_norm_rms_epsilon", null);
+
+    // Reject partial RoPE cleanly if rope.dimension_count != head_dim
+    const rope_dim = try keyOpt(m, p, arch_str, "rope.dimension_count", c.head_dim);
+    if (rope_dim != c.head_dim) return p.set("E_MODEL_KEY", arch_str, "partial RoPE (dimension_count != head_dim) unsupported");
+
+    if (c.n_layer > MAX_LAYERS) return p.set("E_MODEL_KEY", arch_str, "too many layers for this build");
     if (c.n_embd > MAX_EMBD or c.n_ff > MAX_FF or c.n_head > MAX_HEAD or c.head_dim > MAX_HEAD_DIM)
-        return p.set("E_MODEL_KEY", "qwen3", "a dimension is beyond this build's limits");
-    if (c.n_head % c.n_kv != 0) return p.set("E_MODEL_KEY", "qwen3.attention.head_count_kv", "head_count must be a multiple of it");
-    if (c.head_dim % 2 != 0) return p.set("E_MODEL_KEY", "qwen3.attention.key_length", "must be even (rotary pairs)");
-    // Every matmul input width must be whole Q8_0 blocks.
+        return p.set("E_MODEL_KEY", arch_str, "a dimension is beyond this build's limits");
+    if (c.n_head % c.n_kv != 0) return p.set("E_MODEL_KEY", arch_str, "head_count must be a multiple of head_count_kv");
+    if (c.head_dim == 0 or c.head_dim % 2 != 0) return p.set("E_MODEL_KEY", arch_str, "head_dim must be even (rotary pairs)");
     const widths = [_]u32{ c.n_embd, c.n_ff, c.attnWidth() };
     for (widths) |x| {
-        if (x % 32 != 0) return p.set("E_MODEL_KEY", "qwen3", "a matrix width is not a multiple of 32");
+        if (x % 32 != 0) return p.set("E_MODEL_KEY", arch_str, "a matrix width is not a multiple of 32");
     }
 
-    // Vocabulary size comes from the embedding table.
     const te = m.tensor("token_embd.weight") orelse return p.set("E_MODEL_MISSING", "token_embd.weight", "tensor not found");
     if (te.n_dims != 2 or te.ne[1] == 0 or te.ne[1] > MAX_VOCAB) return p.set("E_MODEL_SHAPE", "token_embd.weight", "not a 2-D table of sane size");
     c.vocab = @intCast(te.ne[1]);
-    const tok_embd = try want(m, p, "token_embd.weight", Q8_0, &.{ c.n_embd, c.vocab });
-    const out_norm = try want(m, p, "output_norm.weight", F32, &.{c.n_embd});
+    const tok_embd = try wantWeight(m, p, "token_embd.weight", &.{ c.n_embd, c.vocab });
+    const out_norm = try wantF32(m, p, "output_norm.weight", &.{c.n_embd});
 
     c.tied = m.tensor("output.weight") == null;
-    const out = if (c.tied) tok_embd else try want(m, p, "output.weight", Q8_0, &.{ c.n_embd, c.vocab });
+    const out = if (c.tied) tok_embd else try wantWeight(m, p, "output.weight", &.{ c.n_embd, c.vocab });
+
+    // Optional Llama 3.1/3.2 rope_freqs.weight
+    var rope_freqs: ?*const gguf.Tensor = null;
+    if (m.tensor("rope_freqs.weight") != null) {
+        rope_freqs = try wantF32(m, p, "rope_freqs.weight", &.{c.head_dim / 2});
+    }
+
+    // Qwen2 has QKV biases; Llama may optionally omit them.
+    c.has_qkv_bias = (arch == .qwen2) or (m.tensor("blk.0.attn_q.bias") != null);
 
     const aw: u64 = c.attnWidth();
     const kw: u64 = c.kvWidth();
     var nb: [48]u8 = undefined;
+    var expected: usize = 2 + @as(usize, @intFromBool(!c.tied)) + @as(usize, @intFromBool(rope_freqs != null));
+
     for (0..c.n_layer) |i| {
+        const q_norm = if (c.has_qk_norm) try wantF32(m, p, layerName(&nb, i, "attn_q_norm.weight"), &.{c.head_dim}) else null;
+        const k_norm = if (c.has_qk_norm) try wantF32(m, p, layerName(&nb, i, "attn_k_norm.weight"), &.{c.head_dim}) else null;
+        const bq = if (c.has_qkv_bias) try wantF32(m, p, layerName(&nb, i, "attn_q.bias"), &.{aw}) else null;
+        const bk = if (c.has_qkv_bias) try wantF32(m, p, layerName(&nb, i, "attn_k.bias"), &.{kw}) else null;
+        const bv = if (c.has_qkv_bias) try wantF32(m, p, layerName(&nb, i, "attn_v.bias"), &.{kw}) else null;
+
         w.layers[i] = .{
-            .attn_norm = try want(m, p, layerName(&nb, i, "attn_norm.weight"), F32, &.{c.n_embd}),
-            .wq = try want(m, p, layerName(&nb, i, "attn_q.weight"), Q8_0, &.{ c.n_embd, aw }),
-            .wk = try want(m, p, layerName(&nb, i, "attn_k.weight"), Q8_0, &.{ c.n_embd, kw }),
-            .wv = try want(m, p, layerName(&nb, i, "attn_v.weight"), Q8_0, &.{ c.n_embd, kw }),
-            .q_norm = try want(m, p, layerName(&nb, i, "attn_q_norm.weight"), F32, &.{c.head_dim}),
-            .k_norm = try want(m, p, layerName(&nb, i, "attn_k_norm.weight"), F32, &.{c.head_dim}),
-            .wo = try want(m, p, layerName(&nb, i, "attn_output.weight"), Q8_0, &.{ aw, c.n_embd }),
-            .ffn_norm = try want(m, p, layerName(&nb, i, "ffn_norm.weight"), F32, &.{c.n_embd}),
-            .w_gate = try want(m, p, layerName(&nb, i, "ffn_gate.weight"), Q8_0, &.{ c.n_embd, c.n_ff }),
-            .w_up = try want(m, p, layerName(&nb, i, "ffn_up.weight"), Q8_0, &.{ c.n_embd, c.n_ff }),
-            .w_down = try want(m, p, layerName(&nb, i, "ffn_down.weight"), Q8_0, &.{ c.n_ff, c.n_embd }),
+            .attn_norm = try wantF32(m, p, layerName(&nb, i, "attn_norm.weight"), &.{c.n_embd}),
+            .wq = try wantWeight(m, p, layerName(&nb, i, "attn_q.weight"), &.{ c.n_embd, aw }),
+            .wk = try wantWeight(m, p, layerName(&nb, i, "attn_k.weight"), &.{ c.n_embd, kw }),
+            .wv = try wantWeight(m, p, layerName(&nb, i, "attn_v.weight"), &.{ c.n_embd, kw }),
+            .bq = bq,
+            .bk = bk,
+            .bv = bv,
+            .q_norm = q_norm,
+            .k_norm = k_norm,
+            .wo = try wantWeight(m, p, layerName(&nb, i, "attn_output.weight"), &.{ aw, c.n_embd }),
+            .ffn_norm = try wantF32(m, p, layerName(&nb, i, "ffn_norm.weight"), &.{c.n_embd}),
+            .w_gate = try wantWeight(m, p, layerName(&nb, i, "ffn_gate.weight"), &.{ c.n_embd, c.n_ff }),
+            .w_up = try wantWeight(m, p, layerName(&nb, i, "ffn_up.weight"), &.{ c.n_embd, c.n_ff }),
+            .w_down = try wantWeight(m, p, layerName(&nb, i, "ffn_down.weight"), &.{ c.n_ff, c.n_embd }),
         };
+        expected += 9 + (if (c.has_qk_norm) @as(usize, 2) else 0) + (if (c.has_qkv_bias) @as(usize, 3) else 0);
     }
 
-    // Everything found must account for every tensor in the file: an unknown
-    // extra tensor (a bias, an expert, a LoRA) means a model this engine would run wrong.
-    const expected: usize = 2 + @as(usize, @intFromBool(!c.tied)) + 11 * @as(usize, c.n_layer);
     if (m.tensor_count != expected) {
-        return p.setFmt("E_MODEL_SHAPE", "tensors", "file has {d}, a plain qwen3 of {d} layers has {d}", .{ m.tensor_count, c.n_layer, expected });
+        return p.setFmt("E_MODEL_SHAPE", "tensors", "file has {d}, expected {d} for {s} ({d} layers)", .{ m.tensor_count, expected, arch_str, c.n_layer });
     }
 
+    c.primary_quant = w.layers[0].wq.kind;
     var total: u64 = 0;
     for (m.tensors[0..m.tensor_count]) |t| total += t.nbytes;
     w.cfg = c;
     w.tok_embd = tok_embd;
     w.out_norm = out_norm;
     w.out = out;
+    w.rope_freqs = rope_freqs;
     w.weight_bytes = total;
 }
 
-/// One-line summary and the key sizes. Floats print as integers (no float formatting here).
+/// One-line summary and key sizes.
 pub fn print(w: *const Weights) void {
     const c = w.cfg;
-    serial.write("qwen3: ");
+    const nm = c.archName();
+    serial.write(nm);
+    serial.write(": ");
     serial.dec(c.n_layer);
     serial.write(" layers, d ");
     serial.dec(c.n_embd);
@@ -232,12 +333,15 @@ pub fn print(w: *const Weights) void {
     serial.dec(c.n_ctx_train);
     serial.write(", rope base ");
     serial.dec(@intFromFloat(c.rope_base));
-    serial.write(", eps ");
-    serial.dec(@intFromFloat(c.eps * 1.0e9));
-    serial.write("e-9, ");
-    serial.write(if (c.tied) "tied head" else "own head");
+    serial.write(", ");
+    serial.write(gguf.typeName(c.primary_quant));
+    serial.write(if (c.tied) ", tied head" else ", own head");
+    if (c.has_qkv_bias) serial.write(", qkv-bias");
+    if (c.has_qk_norm) serial.write(", qk-norm");
+    if (w.rope_freqs != null) serial.write(", rope-freqs");
     serial.write("\n");
-    serial.write("qwen3: weights ");
+    serial.write(nm);
+    serial.write(": weights ");
     serial.dec(w.weight_bytes >> 20);
     serial.write(" MiB, KV cache (f16) ");
     serial.dec(2 * 2 * @as(u64, c.n_layer) * c.kvWidth() >> 10);

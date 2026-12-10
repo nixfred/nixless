@@ -587,13 +587,27 @@ pub fn parseCompletionsBody(body: []const u8, prompt_out: []u8, out: *ApiParams)
     return got_prompt;
 }
 
+pub const ChatFormat = enum(u8) {
+    qwen3,
+    chatml,
+    llama3,
+};
+
 /// Parse `POST /v1/chat/completions` JSON body, rendering Qwen3 ChatML directly into `prompt_out`.
 pub fn parseChatBody(body: []const u8, prompt_out: []u8, out: *ApiParams) bool {
+    return parseChatBodyEx(body, prompt_out, out, .qwen3);
+}
+
+/// Parse `POST /v1/chat/completions` JSON body using the active model's chat template.
+pub fn parseChatBodyEx(body: []const u8, prompt_out: []u8, out: *ApiParams, fmt: ChatFormat) bool {
     out.* = .{};
     var c: JsonCursor = .{ .src = body };
     if (!c.expect('{')) return false;
     var got_msgs = false;
     var pw = BufWriter.init(prompt_out);
+    if (fmt == .llama3) {
+        pw.str("<|begin_of_text|>");
+    }
     if (c.expect('}')) return false;
     while (true) {
         var kbuf: [64]u8 = undefined;
@@ -610,12 +624,10 @@ pub fn parseChatBody(body: []const u8, prompt_out: []u8, out: *ApiParams) bool {
                     var role_len: usize = 0;
                     var content_start_pos: usize = 0;
                     var content_len: usize = 0;
-                    // Read role & content into temporary scratch slices using tail of prompt_out if needed.
-                    // Simpler: two-pass or small role buffer + direct scratch at end of prompt_out.
+                    const hdr_reserve: usize = 96;
                     var content_buf_avail = prompt_out[pw.pos..];
-                    // Reserve 64 bytes for ChatML framing (`<|im_start|>role\n...<|im_end|>\n`).
-                    if (content_buf_avail.len < 128) return false;
-                    const tmp_slice = content_buf_avail[64..];
+                    if (content_buf_avail.len < hdr_reserve + 64) return false;
+                    const tmp_slice = content_buf_avail[hdr_reserve..];
                     var cw = BufWriter.init(tmp_slice);
 
                     if (!c.expect('}')) {
@@ -631,7 +643,7 @@ pub fn parseChatBody(body: []const u8, prompt_out: []u8, out: *ApiParams) bool {
                             } else if (std.mem.eql(u8, mkw.written(), "content")) {
                                 cw.pos = 0;
                                 if (!c.readStringInto(&cw) or cw.overflow) return false;
-                                content_start_pos = pw.pos + 64;
+                                content_start_pos = pw.pos + hdr_reserve;
                                 content_len = cw.pos;
                             } else {
                                 if (!c.skipValue(3)) return false;
@@ -642,18 +654,29 @@ pub fn parseChatBody(body: []const u8, prompt_out: []u8, out: *ApiParams) bool {
                         }
                     }
                     if (role_len == 0) return false;
-                    // Emit `<|im_start|>role\n<content><|im_end|>\n` cleanly using memmove.
-                    const hdr_len = "<|im_start|>".len + role_len + 1;
-                    if (hdr_len > 64) return false;
-                    pw.str("<|im_start|>");
-                    pw.str(role_buf[0..role_len]);
-                    pw.byte('\n');
+                    const start_pos = pw.pos;
+                    switch (fmt) {
+                        .qwen3, .chatml => {
+                            pw.str("<|im_start|>");
+                            pw.str(role_buf[0..role_len]);
+                            pw.byte('\n');
+                        },
+                        .llama3 => {
+                            pw.str("<|start_header_id|>");
+                            pw.str(role_buf[0..role_len]);
+                            pw.str("<|end_header_id|>\n\n");
+                        },
+                    }
+                    if (pw.pos - start_pos > hdr_reserve) return false;
                     if (content_len > 0) {
                         if (pw.pos + content_len > prompt_out.len or content_start_pos + content_len > prompt_out.len) return false;
                         std.mem.copyForwards(u8, prompt_out[pw.pos .. pw.pos + content_len], prompt_out[content_start_pos .. content_start_pos + content_len]);
                         pw.pos += content_len;
                     }
-                    pw.str("<|im_end|>\n");
+                    switch (fmt) {
+                        .qwen3, .chatml => pw.str("<|im_end|>\n"),
+                        .llama3 => pw.str("<|eot_id|>"),
+                    }
                     if (pw.overflow) return false;
                     got_msgs = true;
 
@@ -672,8 +695,11 @@ pub fn parseChatBody(body: []const u8, prompt_out: []u8, out: *ApiParams) bool {
         break;
     }
     if (!got_msgs) return false;
-    // Append Qwen3 non-thinking assistant prompt turn (matches Qwen3 Instruct fast chat format).
-    pw.str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    switch (fmt) {
+        .qwen3 => pw.str("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+        .chatml => pw.str("<|im_start|>assistant\n"),
+        .llama3 => pw.str("<|start_header_id|>assistant<|end_header_id|>\n\n"),
+    }
     if (pw.overflow) return false;
     out.prompt_len = pw.pos;
     return true;
