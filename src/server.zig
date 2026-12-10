@@ -187,6 +187,10 @@ fn buildHealthBody() []const u8 {
     w.dec(smp.coreCount());
     w.str(",\"boot_ms\":");
     w.dec(infer.ready_ms);
+    w.str(",\"mem_bw_mb_s\":");
+    w.dec(smp.mem_bw_mb_s);
+    w.str(",\"wake_us\":");
+    w.dec(smp.last_wake_us);
     w.str(",\"uptime_ms\":");
     w.dec(clock.uptimeUs() / 1000);
     w.str("}\n");
@@ -249,6 +253,10 @@ fn buildMetricsBody() []const u8 {
     w.dec(infer.ready_ms);
     w.str("\nnixless_model_load_ms ");
     w.dec(infer.model_load_ms);
+    w.str("\nnixless_mem_bw_mb_s ");
+    w.dec(smp.mem_bw_mb_s);
+    w.str("\nnixless_wake_latency_us ");
+    w.dec(smp.last_wake_us);
     w.str("\nnixless_uptime_ms ");
     w.dec(clock.uptimeUs() / 1000);
     w.str("\n");

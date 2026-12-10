@@ -109,10 +109,12 @@ pub fn build(b: *std.Build) void {
     // (so the boot check can run the matmul test); -Dmodel=none builds an ISO with no
     // module (the E_NO_MODEL test); -Dmodel=<path> bakes a real model in.
     const model_opt = b.option([]const u8, "model", "GGUF to put on the ISO as a module, or 'none'") orelse "tests/fixtures/tiny.gguf";
+    const cmdline_opt = b.option([]const u8, "cmdline", "Optional kernel command line for GRUB ISO") orelse "";
     const have_model = !std.mem.eql(u8, model_opt, "none");
     if (have_model) _ = iso_tree.addCopyFile(b.path(model_opt), "boot/model.gguf");
     const grub_tmpl = @embedFile("grub.cfg");
-    const grub_cfg = std.mem.replaceOwned(u8, b.allocator, grub_tmpl, "@MODULE@", if (have_model) "module2 /boot/model.gguf model" else "") catch @panic("OOM");
+    const grub_step1 = std.mem.replaceOwned(u8, b.allocator, grub_tmpl, "@MODULE@", if (have_model) "module2 /boot/model.gguf model" else "") catch @panic("OOM");
+    const grub_cfg = std.mem.replaceOwned(u8, b.allocator, grub_step1, "@CMDLINE@", cmdline_opt) catch @panic("OOM");
     _ = iso_tree.add("boot/grub/grub.cfg", grub_cfg);
     const mkrescue = b.addSystemCommand(&.{"grub-mkrescue"});
     mkrescue.addArg("-o");
@@ -120,6 +122,19 @@ pub fn build(b: *std.Build) void {
     mkrescue.addDirectoryArg(iso_tree.getDirectory());
     const iso_step = b.step("iso", "Build zig-out/nixless.iso (needs grub-mkrescue, xorriso, mtools)");
     iso_step.dependOn(&b.addInstallFile(iso, "nixless.iso").step);
+
+    // Convenience QEMU run steps (PRD section 13.2)
+    const run_cmd = b.addSystemCommand(&.{ "scripts/qemu-boot-check.sh", "seabios" });
+    run_cmd.step.dependOn(iso_step);
+    b.step("run", "Boot zig-out/nixless.iso under QEMU SeaBIOS").dependOn(&run_cmd.step);
+
+    const run_uefi_cmd = b.addSystemCommand(&.{ "scripts/qemu-boot-check.sh", "ovmf" });
+    run_uefi_cmd.step.dependOn(iso_step);
+    b.step("run-uefi", "Boot zig-out/nixless.iso under QEMU OVMF (UEFI)").dependOn(&run_uefi_cmd.step);
+
+    const run_fw_cmd = b.addSystemCommand(&.{ "scripts/qemu-boot-check.sh", "nixless-fw" });
+    run_fw_cmd.step.dependOn(fw_step);
+    b.step("run-fw", "Boot kernel with custom Nixless BIOS (-bios nixless-fw.bin)").dependOn(&run_fw_cmd.step);
 
     // Host-side parser, tokenizer and engine tests: zig build test
     const test_mod = b.createModule(.{

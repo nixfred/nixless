@@ -14,6 +14,7 @@ pub const Features = struct {
     avx512bw: bool = false,
     avx512vl: bool = false,
     avx512vnni: bool = false,
+    pdpe1gb: bool = false,
 };
 
 pub var features: Features = .{};
@@ -47,6 +48,9 @@ pub fn probe() void {
         f.avx512bw = l7.ebx & (1 << 30) != 0;
         f.avx512vl = l7.ebx & (1 << 31) != 0;
         f.avx512vnni = l7.ecx & (1 << 11) != 0;
+    }
+    if (cpu.cpuid(0x80000000, 0).eax >= 0x80000001) {
+        f.pdpe1gb = cpu.cpuid(0x80000001, 0).edx & (1 << 26) != 0;
     }
     features = f;
 }

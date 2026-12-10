@@ -181,7 +181,22 @@ export fn fw_main() callconv(.c) noreturn {
 
     const mb2_buf: []u8 = @as([*]u8, @ptrFromInt(MB2_INFO_PA))[0..16384];
     var b = mb2_build.Builder.init(mb2_buf);
-    b.addCmdline("boot=nixless-fw");
+    var cmdline_buf: [512]u8 = undefined;
+    const prefix = "boot=nixless-fw";
+    @memcpy(cmdline_buf[0..prefix.len], prefix);
+    var cmdline_len: usize = prefix.len;
+    if (fwcfg.findFile("opt/nixless/cmdline")) |cf| {
+        const take: usize = @min(@as(usize, cf.size), cmdline_buf.len - cmdline_len - 1);
+        if (take > 0) {
+            cmdline_buf[cmdline_len] = ' ';
+            if (fwcfg.dmaRead(cf.select, @intFromPtr(&cmdline_buf[cmdline_len + 1]), @intCast(take))) {
+                var end = cmdline_len + 1 + take;
+                while (end > cmdline_len + 1 and (cmdline_buf[end - 1] == '\n' or cmdline_buf[end - 1] == '\r' or cmdline_buf[end - 1] == 0)) : (end -= 1) {}
+                cmdline_len = end;
+            }
+        }
+    }
+    b.addCmdline(cmdline_buf[0..cmdline_len]);
     b.addMmap(regions[0..n_regions]);
     const rsdp_slice: []const u8 = @as([*]const u8, @ptrFromInt(acpi_res.rsdp_pa))[0..acpi_res.rsdp_size];
     b.addAcpiRsdp(rsdp_slice);

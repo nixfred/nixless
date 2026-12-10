@@ -176,15 +176,100 @@ q8_row_dot_avx512vnni:
     ret
 
 # void q8_matvec_rows_avx2(const u8 *w /*rdi*/, const ActBlock *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
-# Multi-row AVX2 Q8_0 matvec: hoists constant setup and executes a single vzeroupper.
+# 4-row register-blocked AVX2 Q8_0 matvec: loads each activation block once across 4 weight rows,
+# reduces all 4 integer dot products in SIMD via vphaddd (zero GPR<->XMM stalls), and FMA-accumulates.
 .global q8_matvec_rows_avx2
 q8_matvec_rows_avx2:
     test       rcx, rcx
     jz         9f
+    push       rbx
+    push       r12
+    push       r13
     vpcmpeqw   ymm7, ymm7, ymm7
-    vpsrlw     ymm7, ymm7, 15
+    vpsrlw     ymm7, ymm7, 15            # 16 x int16 ones
     mov        r10, rsi                  # save x base
     mov        r11, rdx                  # save nb
+    imul       r9, r11, 34               # row_bytes = nb * 34
+
+    cmp        rcx, 4
+    jb         .Lavx2_1check
+.Lavx2_4row:
+    lea        rbx, [rdi + r9]           # w1
+    lea        r12, [rbx + r9]           # w2
+    lea        r13, [r12 + r9]           # w3
+    vxorps     xmm0, xmm0, xmm0          # [r0, r1, r2, r3] f32 accumulators
+    mov        rsi, r10
+    mov        rdx, r11
+.Lavx2_4loop:
+    test       rdx, rdx
+    jz         .Lavx2_4store
+    prefetcht0 [rdi + 136]
+    prefetcht0 [rbx + 136]
+    prefetcht0 [r12 + 136]
+    prefetcht0 [r13 + 136]
+    vmovdqu    ymm2, [rsi + 8]           # x quants (reused across 4 rows)
+    vbroadcastss xmm6, dword ptr [rsi]   # [dx, dx, dx, dx]
+
+    vmovdqu    ymm1, [rdi + 2]
+    vpsignb    ymm3, ymm1, ymm1
+    vpsignb    ymm4, ymm2, ymm1
+    vpmaddubsw ymm8, ymm3, ymm4
+    vpmaddwd   ymm8, ymm8, ymm7
+
+    vmovdqu    ymm1, [rbx + 2]
+    vpsignb    ymm3, ymm1, ymm1
+    vpsignb    ymm4, ymm2, ymm1
+    vpmaddubsw ymm9, ymm3, ymm4
+    vpmaddwd   ymm9, ymm9, ymm7
+
+    vmovdqu    ymm1, [r12 + 2]
+    vpsignb    ymm3, ymm1, ymm1
+    vpsignb    ymm4, ymm2, ymm1
+    vpmaddubsw ymm10, ymm3, ymm4
+    vpmaddwd   ymm10, ymm10, ymm7
+
+    vmovdqu    ymm1, [r13 + 2]
+    vpsignb    ymm3, ymm1, ymm1
+    vpsignb    ymm4, ymm2, ymm1
+    vpmaddubsw ymm11, ymm3, ymm4
+    vpmaddwd   ymm11, ymm11, ymm7
+
+    # Horizontal reduce 4 x ymm -> xmm8 = [dot0, dot1, dot2, dot3]
+    vphaddd    ymm8, ymm8, ymm9
+    vphaddd    ymm10, ymm10, ymm11
+    vphaddd    ymm8, ymm8, ymm10
+    vextracti128 xmm9, ymm8, 1
+    vpaddd     xmm8, xmm8, xmm9
+    vcvtdq2ps  xmm8, xmm8
+
+    movzx      eax, word ptr [rdi]
+    vmovd      xmm5, eax
+    vpinsrw    xmm5, xmm5, word ptr [rbx], 1
+    vpinsrw    xmm5, xmm5, word ptr [r12], 2
+    vpinsrw    xmm5, xmm5, word ptr [r13], 3
+    vcvtph2ps  xmm5, xmm5
+    vmulps     xmm5, xmm5, xmm6
+    vmulps     xmm8, xmm8, xmm5
+    vaddps     xmm0, xmm0, xmm8
+
+    add        rdi, 34
+    add        rbx, 34
+    add        r12, 34
+    add        r13, 34
+    add        rsi, 40
+    dec        rdx
+    jmp        .Lavx2_4loop
+.Lavx2_4store:
+    vmovups    [r8], xmm0
+    add        r8, 16
+    mov        rdi, r13
+    sub        rcx, 4
+    cmp        rcx, 4
+    jae        .Lavx2_4row
+
+.Lavx2_1check:
+    test       rcx, rcx
+    jz         .Lavx2_done
 0:  vxorps     xmm0, xmm0, xmm0
     mov        rsi, r10
     mov        rdx, r11
@@ -218,7 +303,11 @@ q8_matvec_rows_avx2:
     add        r8, 4
     dec        rcx
     jnz        0b
+.Lavx2_done:
     vzeroupper
+    pop        r13
+    pop        r12
+    pop        rbx
 9:  ret
 
 # Helper macros for 4-row register-blocked AVX-512 VNNI matvec.
@@ -289,9 +378,10 @@ q8_matvec_rows_avx2:
 .endm
 
 # void q8_matvec_rows_avx512vnni(const u8 *w /*rdi*/, const ActBlock *x /*rsi*/, usize nb /*rdx*/, usize rows /*rcx*/, f32 *y /*r8*/)
-# Multi-row 4x register-blocked 512-bit AVX-512 VNNI Q8_0 matvec: loads each ActBlock pair
-# once and reuses it across 4 weight rows, with exact block-order float accumulation so
-# every bit matches q8_matvec_rows_avx2 and the Zig scalar reference.
+# Fully-vectorized 4-row x 2-block 512-bit AVX-512 VNNI Q8_0 matvec:
+# computes 8 block dots per iteration with 4 vpdpbusd instructions, reduces all 8
+# horizontally in SIMD via vshufi32x4 + vpermt2d (zero GPR<->XMM dot stalls),
+# batch-converts 8 f16 weight scales with one vcvtph2ps, and FMA-accumulates in ymm0.
 .global q8_matvec_rows_avx512vnni
 q8_matvec_rows_avx512vnni:
     test       rcx, rcx
@@ -301,51 +391,131 @@ q8_matvec_rows_avx512vnni:
     push       r13
     mov        eax, 0x80808080
     vpbroadcastd zmm7, eax
+    vmovdqu32  zmm15, [rip + .Lvnni_perm_idx]
     mov        r10, rsi                  # x base
     mov        r11, rdx                  # nb
     imul       r9, r11, 34               # row_bytes = nb * 34
 
-    # 4-row register-blocked fast path
     cmp        rcx, 4
     jb         .Lvnni_1check
 .Lvnni_4row:
     lea        rbx, [rdi + r9]           # w1
     lea        r12, [rbx + r9]           # w2
     lea        r13, [r12 + r9]           # w3
-    vxorps     xmm0, xmm0, xmm0
-    vxorps     xmm8, xmm8, xmm8
-    vxorps     xmm9, xmm9, xmm9
-    vxorps     xmm10, xmm10, xmm10
+    vxorps     xmm0, xmm0, xmm0          # [r0, r1, r2, r3] exact block-order accumulators
     mov        rsi, r10
     mov        rdx, r11
 .Lvnni_4loop:
     cmp        rdx, 2
     jb         .Lvnni_4tail
+    prefetcht0 [rdi + 204]
+    prefetcht0 [rbx + 204]
+    prefetcht0 [r12 + 204]
+    prefetcht0 [r13 + 204]
+
+    # Load activation pair once: quants (zmm2), biases (ymm4), scales (ymm6)
     vmovdqu      ymm2, [rsi + 8]
     vinserti64x4 zmm2, zmm2, [rsi + 48], 1
-    vmovss       xmm11, dword ptr [rsi]
-    vmovss       xmm12, dword ptr [rsi + 40]
-    vnni_pair_row rdi, xmm0
-    vnni_pair_row rbx, xmm8
-    vnni_pair_row r12, xmm9
-    vnni_pair_row r13, xmm10
-    add        rsi, 80
-    sub        rdx, 2
-    jmp        .Lvnni_4loop
+    vmovd        xmm4, dword ptr [rsi + 4]
+    vpinsrd      xmm4, xmm4, dword ptr [rsi + 44], 1
+    vpbroadcastq ymm4, xmm4              # [bias0, bias1] x 4
+    vmovss       xmm6, dword ptr [rsi]
+    vinsertps    xmm6, xmm6, dword ptr [rsi + 40], 0x10
+    vpbroadcastq ymm6, xmm6              # [dx0, dx1] x 4
+
+    # 4 weight rows x 2 blocks -> 4 x vpdpbusd
+    vmovdqu      ymm1, [rdi + 2]
+    vinserti64x4 zmm1, zmm1, [rdi + 36], 1
+    vpxord       zmm1, zmm1, zmm7
+    vpxord       zmm10, zmm10, zmm10
+    vpdpbusd     zmm10, zmm1, zmm2
+
+    vmovdqu      ymm1, [rbx + 2]
+    vinserti64x4 zmm1, zmm1, [rbx + 36], 1
+    vpxord       zmm1, zmm1, zmm7
+    vpxord       zmm11, zmm11, zmm11
+    vpdpbusd     zmm11, zmm1, zmm2
+
+    vmovdqu      ymm1, [r12 + 2]
+    vinserti64x4 zmm1, zmm1, [r12 + 36], 1
+    vpxord       zmm1, zmm1, zmm7
+    vpxord       zmm12, zmm12, zmm12
+    vpdpbusd     zmm12, zmm1, zmm2
+
+    vmovdqu      ymm1, [r13 + 2]
+    vinserti64x4 zmm1, zmm1, [r13 + 36], 1
+    vpxord       zmm1, zmm1, zmm7
+    vpxord       zmm13, zmm13, zmm13
+    vpdpbusd     zmm13, zmm1, zmm2
+
+    # Horizontal reduce all 8 block dots simultaneously in SIMD -> ymm16
+    vshufi32x4   zmm16, zmm10, zmm11, 0x88
+    vshufi32x4   zmm17, zmm10, zmm11, 0xDD
+    vpaddd       zmm16, zmm16, zmm17
+    vshufi32x4   zmm18, zmm12, zmm13, 0x88
+    vshufi32x4   zmm19, zmm12, zmm13, 0xDD
+    vpaddd       zmm18, zmm18, zmm19
+
+    vpshufd      zmm17, zmm16, 0x4E
+    vpaddd       zmm16, zmm16, zmm17
+    vpshufd      zmm17, zmm16, 0xB1
+    vpaddd       zmm16, zmm16, zmm17
+
+    vpshufd      zmm19, zmm18, 0x4E
+    vpaddd       zmm18, zmm18, zmm19
+    vpshufd      zmm19, zmm18, 0xB1
+    vpaddd       zmm18, zmm18, zmm19
+
+    vpermt2d     zmm16, zmm15, zmm18     # ymm16 = [r0b0, r0b1, r1b0, r1b1, r2b0, r2b1, r3b0, r3b1]
+    vpsubd       ymm16, ymm16, ymm4      # subtract VNNI unsigned biases
+    vcvtdq2ps    ymm16, ymm16
+
+    # Batch-load & convert all 8 f16 weight scales -> ymm5, exact block-order add into xmm0
+    movzx        eax, word ptr [rdi]
+    vmovd        xmm5, eax
+    vpinsrw      xmm5, xmm5, word ptr [rdi + 34], 1
+    vpinsrw      xmm5, xmm5, word ptr [rbx], 2
+    vpinsrw      xmm5, xmm5, word ptr [rbx + 34], 3
+    vpinsrw      xmm5, xmm5, word ptr [r12], 4
+    vpinsrw      xmm5, xmm5, word ptr [r12 + 34], 5
+    vpinsrw      xmm5, xmm5, word ptr [r13], 6
+    vpinsrw      xmm5, xmm5, word ptr [r13 + 34], 7
+    vcvtph2ps    ymm5, xmm5
+    vmulps       ymm5, ymm5, ymm6        # dw * dx (8 lanes)
+    vmulps       ymm16, ymm16, ymm5      # dot * (dw * dx) (8 lanes)
+    vextractf32x4 xmm5, ymm16, 1         # [r2b0, r2b1, r3b0, r3b1]
+    vshufps      xmm6, xmm16, xmm5, 0x88 # [r0b0, r1b0, r2b0, r3b0]
+    vshufps      xmm5, xmm16, xmm5, 0xDD # [r0b1, r1b1, r2b1, r3b1]
+    vaddps       xmm0, xmm0, xmm6
+    vaddps       xmm0, xmm0, xmm5
+
+    add          rdi, 68
+    add          rbx, 68
+    add          r12, 68
+    add          r13, 68
+    add          rsi, 80
+    sub          rdx, 2
+    jmp          .Lvnni_4loop
+
 .Lvnni_4tail:
-    test       rdx, rdx
-    jz         .Lvnni_4store
-    vmovdqu    ymm2, [rsi + 8]
-    vmovss     xmm11, dword ptr [rsi]
-    vnni_odd_row rdi, xmm0
-    vnni_odd_row rbx, xmm8
-    vnni_odd_row r12, xmm9
-    vnni_odd_row r13, xmm10
+    test         rdx, rdx
+    jz           .Lvnni_4store
+    # Optional odd trailing block
+    vmovss       xmm8, xmm0, xmm0
+    vshufps      xmm9, xmm0, xmm0, 0x55
+    vshufps      xmm10, xmm0, xmm0, 0xAA
+    vshufps      xmm14, xmm0, xmm0, 0xFF
+    vmovdqu      ymm2, [rsi + 8]
+    vmovss       xmm11, dword ptr [rsi]
+    vnni_odd_row rdi, xmm8
+    vnni_odd_row rbx, xmm9
+    vnni_odd_row r12, xmm10
+    vnni_odd_row r13, xmm14
+    vunpcklps    xmm8, xmm8, xmm9
+    vunpcklps    xmm10, xmm10, xmm14
+    vmovlhps     xmm0, xmm8, xmm10
 .Lvnni_4store:
-    vmovss     dword ptr [r8], xmm0
-    vmovss     dword ptr [r8 + 4], xmm8
-    vmovss     dword ptr [r8 + 8], xmm9
-    vmovss     dword ptr [r8 + 12], xmm10
+    vmovups    [r8], xmm0
     add        r8, 16
     mov        rdi, r13                  # r13 already sits at start of next 4-row tile
     sub        rcx, 4
@@ -384,3 +554,66 @@ q8_matvec_rows_avx512vnni:
     pop        r12
     pop        rbx
 9:  ret
+
+# u64 simd_mem_read_sum_avx2(const u8 *ptr /*rdi*/, usize bytes /*rsi*/)
+# Streaming 4x32B AVX2 read-sum for measuring VM DRAM read bandwidth ceiling (PRD 1.4 & 15).
+.global simd_mem_read_sum_avx2
+simd_mem_read_sum_avx2:
+    vpxor      ymm0, ymm0, ymm0
+    vpxor      ymm1, ymm1, ymm1
+    vpxor      ymm2, ymm2, ymm2
+    vpxor      ymm3, ymm3, ymm3
+    shr        rsi, 7                    # 128 bytes per iter
+    jz         2f
+1:  vpaddq     ymm0, ymm0, [rdi]
+    vpaddq     ymm1, ymm1, [rdi + 32]
+    vpaddq     ymm2, ymm2, [rdi + 64]
+    vpaddq     ymm3, ymm3, [rdi + 96]
+    add        rdi, 128
+    dec        rsi
+    jnz        1b
+2:  vpaddq     ymm0, ymm0, ymm1
+    vpaddq     ymm2, ymm2, ymm3
+    vpaddq     ymm0, ymm0, ymm2
+    vextracti128 xmm1, ymm0, 1
+    vpaddq     xmm0, xmm0, xmm1
+    vpsrldq    xmm1, xmm0, 8
+    vpaddq     xmm0, xmm0, xmm1
+    vmovq      rax, xmm0
+    vzeroupper
+    ret
+
+# u64 simd_mem_read_sum_avx512(const u8 *ptr /*rdi*/, usize bytes /*rsi*/)
+# Streaming 4x64B AVX-512 read-sum for measuring VM DRAM read bandwidth ceiling (PRD 1.4 & 15).
+.global simd_mem_read_sum_avx512
+simd_mem_read_sum_avx512:
+    vpxord     zmm0, zmm0, zmm0
+    vpxord     zmm1, zmm1, zmm1
+    vpxord     zmm2, zmm2, zmm2
+    vpxord     zmm3, zmm3, zmm3
+    shr        rsi, 8                    # 256 bytes per iter
+    jz         2f
+1:  vpaddq     zmm0, zmm0, [rdi]
+    vpaddq     zmm1, zmm1, [rdi + 64]
+    vpaddq     zmm2, zmm2, [rdi + 128]
+    vpaddq     zmm3, zmm3, [rdi + 192]
+    add        rdi, 256
+    dec        rsi
+    jnz        1b
+2:  vpaddq     zmm0, zmm0, zmm1
+    vpaddq     zmm2, zmm2, zmm3
+    vpaddq     zmm0, zmm0, zmm2
+    vextracti64x4 ymm1, zmm0, 1
+    vpaddq     ymm0, ymm0, ymm1
+    vextracti128 xmm1, ymm0, 1
+    vpaddq     xmm0, xmm0, xmm1
+    vpsrldq    xmm1, xmm0, 8
+    vpaddq     xmm0, xmm0, xmm1
+    vmovq      rax, xmm0
+    vzeroupper
+    ret
+
+.section .rodata
+.align 64
+.Lvnni_perm_idx:
+    .long 0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0

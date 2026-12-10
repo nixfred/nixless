@@ -8,6 +8,7 @@
 const mb2 = @import("mb2.zig");
 const pmm = @import("pmm.zig");
 const cpu = @import("cpu.zig");
+const cpuinfo = @import("cpuinfo.zig");
 const serial = @import("serial.zig");
 
 const sym = @import("sym.zig");
@@ -20,6 +21,7 @@ const PS: u64 = 0x80;
 const NX: u64 = @as(u64, 1) << 63;
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const LARGE: u64 = 2 * 1024 * 1024;
+const HUGE: u64 = 1024 * 1024 * 1024;
 
 var pml4: [*]u64 = undefined;
 var guards: [16]u64 = [_]u64{0} ** 16;
@@ -47,7 +49,32 @@ fn table(parent: [*]u64, idx: usize) [*]u64 {
 
 fn pdFor(va: u64) [*]u64 {
     const pdpt = table(pml4, @intCast((va >> 39) & 511));
-    return table(pdpt, @intCast((va >> 30) & 511));
+    const idx: usize = @intCast((va >> 30) & 511);
+    const e = pdpt[idx];
+    if (e & P != 0 and e & PS != 0) {
+        // Split 1 GiB huge page into 512 x 2 MiB pages on demand (e.g., guard page or MMIO).
+        const pd: [*]u64 = @ptrFromInt(pmm.alloc() orelse @panic("E_OOM: no frame to split a 1 GiB page"));
+        const flags = e & ~(ADDR_MASK | (@as(u64, 1) << 12));
+        const base = e & 0x000F_FFFF_C000_0000;
+        for (0..512) |i| pd[i] = (base + i * LARGE) | flags;
+        pdpt[idx] = @intFromPtr(pd) | P | RW;
+        cpu.setCr3(cpu.cr3()); // flush any cached 1 GiB TLB entry
+        return pd;
+    }
+    return table(pdpt, idx);
+}
+
+fn map1g(va: u64, flags: u64) void {
+    const pdpt = table(pml4, @intCast((va >> 39) & 511));
+    pdpt[@intCast((va >> 30) & 511)] = va | flags | P | PS;
+}
+
+fn isPureRam1g(base: u64, info: mb2.Info) bool {
+    var va = base;
+    while (va < base + HUGE) : (va += LARGE) {
+        if (classify(va, va + LARGE, info) != .ram) return false;
+    }
+    return true;
 }
 
 fn map4k(va: u64, pa: u64, flags: u64) void {
@@ -148,14 +175,23 @@ pub fn init(info: mb2.Info) void {
         map4k(pa, pa, flags);
     }
 
-    // Everything else in 2 MiB pages, by what the memory map says it is.
+    // Everything else: 1 GiB huge pages for pure-RAM 1 GiB regions when pdpe1gb is present
+    // (PRD section 6: eliminates 2 MiB dTLB misses across model weights & KV cache), else 2 MiB pages.
+    var huge_count: u64 = 0;
     var va: u64 = LARGE;
-    while (va < top) : (va += LARGE) {
+    while (va < top) {
+        if (cpuinfo.features.pdpe1gb and va >= HUGE and (va & (HUGE - 1)) == 0 and va + HUGE <= top and isPureRam1g(va, info)) {
+            map1g(va, RW | NX);
+            huge_count += 1;
+            va += HUGE;
+            continue;
+        }
         switch (classify(va, va + LARGE, info)) {
             .ram => map2m(va, RW | NX),
             .mmio => map2m(va, RW | NX | PCD | PWT),
             .none => {},
         }
+        va += LARGE;
     }
 
     // The image lives in the first 2 MiB (linker.ld asserts it), so the 4 KiB loop above covers it.
@@ -164,6 +200,11 @@ pub fn init(info: mb2.Info) void {
     cpu.setCr3(@intFromPtr(pml4));
     serial.write("vmm: page tables loaded, mapped up to ");
     serial.hex(top);
+    if (huge_count > 0) {
+        serial.write(" (");
+        serial.dec(huge_count);
+        serial.write(" x 1GiB huge)");
+    }
     serial.write("\n");
 }
 

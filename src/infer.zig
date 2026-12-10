@@ -19,6 +19,7 @@ extern fn nixless_engine_scratch_bytes(spec: *const abi.Spec) callconv(.c) usize
 extern fn nixless_engine_kv_bytes(spec: *const abi.Spec) callconv(.c) usize;
 extern fn nixless_engine_init(state: *anyopaque, spec: *const abi.Spec, scratch: [*]u8, scratch_len: usize, kv: [*]u8, kv_len: usize) callconv(.c) i32;
 extern fn nixless_engine_forward(state: *anyopaque, token: u32, pos: u32) callconv(.c) u32;
+extern fn nixless_engine_forward_ex(state: *anyopaque, token: u32, pos: u32, compute_logits: u32) callconv(.c) u32;
 extern fn nixless_engine_sample_ex(
     state: *const anyopaque,
     temp_x1000: u32,
@@ -272,13 +273,87 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
     serial.dec(kv_len_bytes >> 20);
     serial.write(" MiB)\n");
 
+    if (gg.file.len >= 32 * 1024 * 1024) {
+        smp.measureWakeLatency();
+        _ = smp.measureMemoryBandwidth(gg.file);
+    }
+
     if (!have_tok) {
         // Synthetic mini-qwen3 smoke test (no tokenizer in fixture).
         const next_id = nixless_engine_forward(&engine_state, 1, 0);
         serial.write("infer: forward ok (no tokenizer), next token ");
         serial.dec(next_id);
         serial.write("\n");
+    } else if (std.mem.indexOf(u8, cmdline, "bench=1") != null) {
+        runBenchSuite();
     }
+}
+
+/// PRD Section 15 benchmark: exact 34 prompt tokens, 64 greedy decode tokens, 3 runs (cold KV each run).
+pub fn runBenchSuite() void {
+    if (!engine_ready or !have_tok) return;
+    const raw_prompt = tok.encode(GOLDEN_PROMPT, &prompt_ids, true) catch return;
+    if (raw_prompt == 0 or raw_prompt + 64 > active_ctx) return;
+    // Pad or trim to exact 34 prompt tokens (matching `llama-bench -p 34 -n 64` in PRD section 15).
+    var n_prompt: usize = raw_prompt;
+    while (n_prompt < 34) : (n_prompt += 1) {
+        prompt_ids[n_prompt] = prompt_ids[n_prompt - raw_prompt];
+    }
+    if (n_prompt > 34) n_prompt = 34;
+
+    serial.write("bench: start simd=");
+    serial.write(simdName(active_simd));
+    serial.write(" cores=");
+    serial.dec(smp.activeCores());
+    serial.write(" boot=");
+    serial.write(boot_path);
+    serial.write(" prompt=");
+    serial.dec(n_prompt);
+    serial.write(" gen=64 runs=3\n");
+
+    for (0..3) |run_idx| {
+        kv_len = 0; // cold KV every run for honest prefill + decode timing
+        const t_pre0 = clock.uptimeUs();
+        var pos: u32 = 0;
+        var next_tok: u32 = 0;
+        while (pos < n_prompt) : (pos += 1) {
+            const need_logits: u32 = if (pos + 1 == n_prompt) 1 else 0;
+            next_tok = nixless_engine_forward_ex(&engine_state, prompt_ids[pos], pos, need_logits);
+            kv_tokens[pos] = prompt_ids[pos];
+        }
+        kv_len = pos;
+        const pre_us = clock.uptimeUs() - t_pre0;
+
+        const t_dec0 = clock.uptimeUs();
+        for (0..64) |step| {
+            gen_ids[step] = next_tok;
+            if (step + 1 < 64) {
+                next_tok = nixless_engine_forward_ex(&engine_state, next_tok, pos, 1);
+                kv_tokens[pos] = gen_ids[step];
+                pos += 1;
+            }
+        }
+        kv_len = pos;
+        const dec_us = clock.uptimeUs() - t_dec0;
+
+        serial.write("bench: run ");
+        serial.dec(run_idx + 1);
+        serial.write(" prefill ");
+        printRateX10(n_prompt, pre_us);
+        serial.write(" tok/s (");
+        serial.dec(pre_us);
+        serial.write(" us), decode ");
+        printRateX10(64, dec_us);
+        serial.write(" tok/s (");
+        serial.dec(dec_us);
+        serial.write(" us)\n");
+    }
+    serial.write("bench: ids:");
+    for (gen_ids[0..64], 0..) |id, i| {
+        serial.write(if (i == 0) " " else ",");
+        serial.dec(id);
+    }
+    serial.write("\n");
 }
 
 /// Serial M3 golden 64-token self-test (run at boot when no network server is taking over).
@@ -293,8 +368,9 @@ pub fn runSerialDemo() void {
     const t_pre0 = clock.uptimeUs();
     var pos: u32 = 0;
     var next_tok: u32 = 0;
-    for (prompt_ids[0..n_prompt]) |tid| {
-        next_tok = nixless_engine_forward(&engine_state, tid, pos);
+    for (prompt_ids[0..n_prompt], 0..) |tid, pi| {
+        const need_logits: u32 = if (pi + 1 == n_prompt) 1 else 0;
+        next_tok = nixless_engine_forward_ex(&engine_state, tid, pos, need_logits);
         kv_tokens[pos] = tid;
         pos += 1;
     }
@@ -404,7 +480,8 @@ pub fn generate(
     var pos: u32 = @intCast(common);
     var aborted = false;
     while (pos < n_prompt) : (pos += 1) {
-        _ = nixless_engine_forward(&engine_state, prompt_ids[pos], pos);
+        const need_logits: u32 = if (pos + 1 == n_prompt) 1 else 0;
+        _ = nixless_engine_forward_ex(&engine_state, prompt_ids[pos], pos, need_logits);
         kv_tokens[pos] = prompt_ids[pos];
         kv_len = pos + 1;
         if (on_poll) |poll| {
