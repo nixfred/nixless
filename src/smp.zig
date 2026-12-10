@@ -26,7 +26,8 @@ const AP_PAUSE_SPINS: u32 = 4096;
 const BSP_PAUSE_SPINS: u32 = 4096;
 
 var apic_ids: [acpi.MAX_CPUS]u8 = undefined;
-var cpu_count: usize = 1; // including the BSP
+var cpu_count: usize = 1; // total online cores including BSP
+var active_count = std.atomic.Value(usize).init(1); // active worker limit (1..cpu_count)
 var bsp_id: u32 = 0;
 
 var online = std.atomic.Value(usize).init(1);
@@ -91,10 +92,13 @@ export fn ap_entry() callconv(.c) noreturn {
         }
         if (gen != my_gen) {
             seen[index].store(gen, .monotonic);
-            if (cur_work) |f| f(index, cpu_count, cur_ctx);
-            const finished = done.fetchAdd(1, .acq_rel) + 1;
-            if (finished == cpu_count - 1) {
-                lapic.sendIpi(bsp_id, lapic.icrFixed(lapic.VEC_WAKE));
+            const lim = active_count.load(.acquire);
+            if (index < lim) {
+                if (cur_work) |f| f(index, lim, cur_ctx);
+                const finished = done.fetchAdd(1, .acq_rel) + 1;
+                if (finished == lim - 1) {
+                    lapic.sendIpi(bsp_id, lapic.icrFixed(lapic.VEC_WAKE));
+                }
             }
             continue;
         }
@@ -116,11 +120,22 @@ var percpu_base: [acpi.MAX_CPUS]u64 = undefined;
 var ist_top: [acpi.MAX_CPUS]u64 = undefined;
 
 fn allBack() bool {
-    return done.load(.acquire) >= cpu_count - 1;
+    const lim = active_count.load(.acquire);
+    return done.load(.acquire) >= lim - 1;
 }
 
 pub fn coreCount() usize {
     return cpu_count;
+}
+
+pub fn activeCores() usize {
+    return active_count.load(.acquire);
+}
+
+/// Limit worker parallelism to `n` cores (clamped to `1..cpu_count`). Unused APs stay halted.
+pub fn setActiveCores(n: usize) void {
+    const clamped = @max(@as(usize, 1), @min(n, cpu_count));
+    active_count.store(clamped, .release);
 }
 
 fn readRflags() u64 {
@@ -129,10 +144,11 @@ fn readRflags() u64 {
     );
 }
 
-/// Dispatch `func(worker_idx, cpu_count, ctx)` across all online cores (BSP + APs).
-/// Returns once every core has completed its slice.
+/// Dispatch `func(worker_idx, active_cores, ctx)` across active online cores (BSP + APs).
+/// Returns once every active core has completed its slice.
 pub fn runParallel(func: abi.WorkFn, ctx: usize) callconv(.c) void {
-    if (cpu_count <= 1) {
+    const lim = active_count.load(.acquire);
+    if (lim <= 1) {
         func(0, 1, ctx);
         return;
     }
@@ -148,13 +164,13 @@ pub fn runParallel(func: abi.WorkFn, ctx: usize) callconv(.c) void {
         var bit_idx: usize = 0;
         while (bit_idx < 64) : (bit_idx += 1) {
             const idx = w * 64 + bit_idx;
-            if (idx == 0 or idx >= cpu_count) continue;
+            if (idx == 0 or idx >= lim) continue;
             if (m & (@as(u64, 1) << @as(u6, @intCast(bit_idx))) != 0) {
                 lapic.sendIpi(apic_ids[idx], lapic.icrFixed(lapic.VEC_WAKE));
             }
         }
     }
-    func(0, cpu_count, ctx);
+    func(0, lim, ctx);
 
     var spins: u32 = 0;
     while (!allBack() and spins < BSP_PAUSE_SPINS) : (spins += 1) cpu.pause();
@@ -211,6 +227,7 @@ pub fn start(info: *const acpi.Info) void {
         started += 1;
     }
     cpu_count = started;
+    active_count.store(started, .release);
     serial.write("smp: ");
     serial.dec(cpu_count);
     serial.write(" cores online\n");

@@ -8,6 +8,16 @@ const idt = @import("idt.zig");
 const vmm = @import("vmm.zig");
 
 var panicking = std.atomic.Value(bool).init(false);
+pub var reboot_on_panic: bool = false;
+
+fn finishPanic() noreturn {
+    if (reboot_on_panic) {
+        serial.write("  rebooting (panic=reboot)...\n");
+        cpu.outb(0xCF9, 0x06); // q35 ICH9 full reset
+        cpu.outb(0x64, 0xFE); // legacy KBC reset fallback
+    }
+    cpu.haltForever();
+}
 
 const exception_names = [32][]const u8{
     "#DE divide error",           "#DB debug",                 "NMI",                        "#BP breakpoint",
@@ -92,7 +102,7 @@ pub fn exceptionPanic(frame: *idt.Frame) noreturn {
     serial.hex(frame.rip);
     serial.write("\n");
     backtrace(frame.rbp);
-    cpu.haltForever();
+    finishPanic();
 }
 
 pub fn softwarePanic(msg: []const u8, first_addr: ?usize) noreturn {
@@ -100,5 +110,5 @@ pub fn softwarePanic(msg: []const u8, first_addr: ?usize) noreturn {
     if (first_addr) |a| reg("at ", a);
     controlRegs();
     backtrace(cpu.rbp());
-    cpu.haltForever();
+    finishPanic();
 }

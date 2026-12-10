@@ -10,6 +10,7 @@ const sym = @import("sym.zig");
 
 var bitmap: [*]u64 = undefined;
 var frames: u64 = 0;
+var total_ram_frames: u64 = 0;
 var free_frames: u64 = 0;
 var hint: u64 = 0;
 
@@ -85,6 +86,7 @@ pub fn init(info: mb2.Info) void {
             }
         }
     }
+    total_ram_frames = free_frames;
     reserve(0, 0x100000); // low 1 MiB
     reserve(kstart, kend - kstart);
     reserve(info.base, info_total);
@@ -193,4 +195,8 @@ pub fn free(pa: u64) void {
 
 pub fn freeBytes() u64 {
     return free_frames * FRAME;
+}
+
+pub fn totalBytes() u64 {
+    return total_ram_frames * FRAME;
 }

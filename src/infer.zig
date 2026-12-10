@@ -8,6 +8,7 @@ const abi = @import("engine_abi.zig");
 const gguf = @import("gguf.zig");
 const http = @import("http.zig");
 const model = @import("model.zig");
+const panic_mod = @import("panic.zig");
 const pmm = @import("pmm.zig");
 const quant = @import("quant.zig");
 const serial = @import("serial.zig");
@@ -18,9 +19,27 @@ extern fn nixless_engine_scratch_bytes(spec: *const abi.Spec) callconv(.c) usize
 extern fn nixless_engine_kv_bytes(spec: *const abi.Spec) callconv(.c) usize;
 extern fn nixless_engine_init(state: *anyopaque, spec: *const abi.Spec, scratch: [*]u8, scratch_len: usize, kv: [*]u8, kv_len: usize) callconv(.c) i32;
 extern fn nixless_engine_forward(state: *anyopaque, token: u32, pos: u32) callconv(.c) u32;
-extern fn nixless_engine_sample(state: *const anyopaque, temp_x1000: u32, top_p_x1000: u32, top_k: u32, rng_state: *u64) callconv(.c) u32;
+extern fn nixless_engine_sample_ex(
+    state: *const anyopaque,
+    temp_x1000: u32,
+    top_p_x1000: u32,
+    top_k: u32,
+    min_p_x1000: u32,
+    rep_penalty_x1000: u32,
+    recent: ?[*]const u32,
+    recent_len: usize,
+    rng_state: *u64,
+) callconv(.c) u32;
+extern fn nixless_engine_top_logprobs(state: *const anyopaque, k: u32, out_ids: [*]u32, out_lp_x10000: [*]i32) callconv(.c) u32;
 
 pub const MAX_KV_CTX: usize = 4096;
+pub const MAX_LP_STEPS: usize = 64;
+
+pub const LogprobStep = struct {
+    count: u8 = 0,
+    ids: [http.MAX_LOGPROBS_TOP]u32 = [_]u32{0} ** http.MAX_LOGPROBS_TOP,
+    lp_x10000: [http.MAX_LOGPROBS_TOP]i32 = [_]i32{0} ** http.MAX_LOGPROBS_TOP,
+};
 
 var engine_state: [abi.STATE_BYTES]u8 align(64) = undefined;
 var layer_ptrs: [abi.MAX_LAYERS]abi.LayerPtrs = undefined;
@@ -50,6 +69,11 @@ pub var prompt_tokens_total: u64 = 0;
 pub var generated_tokens_total: u64 = 0;
 pub var last_prefill_x10: u64 = 0;
 pub var last_decode_x10: u64 = 0;
+pub var last_prefill_us: u64 = 0;
+pub var last_decode_us: u64 = 0;
+pub var kv_cache_bytes: usize = 0;
+pub var engine_scratch_bytes: usize = 0;
+pub var model_load_ms: u64 = 0;
 
 // Golden prompt verified 64/64 identical to default llama.cpp (F16 KV + flash attn) and F32 KV.
 const GOLDEN_PROMPT = "<|im_start|>user\nWhat is the Fibonacci sequence? Write the first 12 numbers and the recurrence relation.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -85,10 +109,27 @@ fn allocArena(bytes: usize, what: []const u8) []u8 {
     return @as([*]u8, @ptrFromInt(pa))[0 .. frames * pmm.FRAME];
 }
 
-fn pickSimd() abi.SimdKind {
+fn pickSimd(cmdline: []const u8) abi.SimdKind {
+    var it = std.mem.tokenizeScalar(u8, cmdline, ' ');
+    while (it.next()) |t| {
+        if (std.mem.eql(u8, t, "simd=scalar")) return .scalar;
+        if (std.mem.eql(u8, t, "simd=avx2")) {
+            return if (quant.haveAvx2()) .avx2 else .scalar;
+        }
+    }
     if (quant.haveAvx512Vnni()) return .avx512_vnni;
     if (quant.haveAvx2()) return .avx2;
     return .scalar;
+}
+
+fn parseCmdlineUint(cmdline: []const u8, prefix: []const u8) ?u32 {
+    var it = std.mem.tokenizeScalar(u8, cmdline, ' ');
+    while (it.next()) |t| {
+        if (std.mem.startsWith(u8, t, prefix)) {
+            return std.fmt.parseInt(u32, t[prefix.len..], 10) catch null;
+        }
+    }
+    return null;
 }
 
 fn pickMaxCtx(spec_template: *const abi.Spec, scratch_reserve: usize) u32 {
@@ -126,6 +167,17 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
         boot_path = "nixless-fw";
     } else {
         boot_path = "grub";
+    }
+    if (std.mem.indexOf(u8, cmdline, "panic=reboot") != null) {
+        panic_mod.reboot_on_panic = true;
+    }
+    if (parseCmdlineUint(cmdline, "threads=")) |th| {
+        smp.setActiveCores(th);
+        serial.write("smp: active threads limited to ");
+        serial.dec(smp.activeCores());
+        serial.write(" of ");
+        serial.dec(smp.coreCount());
+        serial.write("\n");
     }
     model_bytes = gg.file.len;
     if (gg.findString("general.name")) |nm| {
@@ -166,7 +218,7 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
         };
     }
 
-    active_simd = pickSimd();
+    active_simd = pickSimd(cmdline);
     var spec: abi.Spec = .{
         .n_layer = c.n_layer,
         .n_embd = c.n_embd,
@@ -186,13 +238,19 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
         .parallel = smp.runParallel,
     };
 
-    const max_ctx = pickMaxCtx(&spec, 16 * 1024 * 1024);
+    var max_ctx = pickMaxCtx(&spec, 20 * 1024 * 1024);
+    if (parseCmdlineUint(cmdline, "ctx=")) |req_ctx| {
+        const clamped = std.math.clamp(req_ctx, 256, @min(c.n_ctx_train, @as(u32, MAX_KV_CTX)));
+        if (clamped < max_ctx) max_ctx = clamped;
+    }
     if (max_ctx == 0) model.fatal("E_OOM", "not enough RAM for even 256-token KV cache");
     spec.max_ctx = max_ctx;
     active_ctx = max_ctx;
 
     const scratch_len = nixless_engine_scratch_bytes(&spec);
     const kv_len_bytes = nixless_engine_kv_bytes(&spec);
+    engine_scratch_bytes = scratch_len;
+    kv_cache_bytes = kv_len_bytes;
     const scratch = allocArena(scratch_len, "engine scratch");
     const kv = allocArena(kv_len_bytes, "kv cache");
 
@@ -207,7 +265,7 @@ pub fn initIfLoaded(gg: *const gguf.Model, cmdline: []const u8) void {
     serial.write(" ms, simd ");
     serial.write(simdName(active_simd));
     serial.write(", cores ");
-    serial.dec(smp.coreCount());
+    serial.dec(smp.activeCores());
     serial.write(", ctx ");
     serial.dec(max_ctx);
     serial.write(" (kv ");
@@ -290,6 +348,7 @@ pub fn runSerialDemo() void {
 }
 
 pub const TokenCallback = *const fn (ctx: usize, tok_id: u32, piece: []const u8) bool;
+pub const PollCallback = *const fn (ctx: usize) bool;
 
 pub const GenError = error{ NotReady, PromptTooLong, BadPrompt };
 
@@ -297,6 +356,7 @@ pub const GenResult = struct {
     prompt_tokens: usize,
     completion_tokens: usize,
     text_len: usize,
+    logprobs_steps: usize,
     finish_reason: []const u8,
     aborted: bool,
     prefill_us: u64,
@@ -308,19 +368,22 @@ fn isStopToken(id: u32) bool {
     const kind = tok.tokenKind(id);
     if (kind == @intFromEnum(tokenizer.TokenKind.control)) {
         const s = tok.tokenBytes(id);
-        if (std.mem.eql(u8, s, "<|im_end|>") or std.mem.eql(u8, s, "<|endoftext|>")) return true;
+        if (std.mem.eql(u8, s, "<|im_end|>") or std.mem.eql(u8, s, "<|endoftext|>") or std.mem.eql(u8, s, "<|eot_id|>")) return true;
     }
     return false;
 }
 
-/// Run one HTTP API inference request (with KV prefix reuse, sampling, stop strings, and optional streaming callback).
+/// Run one HTTP API inference request (with KV prefix reuse, full sampling, stop strings,
+/// optional top-N logprobs, periodic network polling, and mid-stream disconnect abort).
 pub fn generate(
     prompt: []const u8,
     params: *const http.ApiParams,
     out_text: []u8,
     out_ids: []u32,
+    out_logprobs: ?[]LogprobStep,
     on_tok: ?TokenCallback,
-    on_tok_ctx: usize,
+    on_poll: ?PollCallback,
+    cb_ctx: usize,
 ) GenError!GenResult {
     if (!engine_ready or !have_tok) return error.NotReady;
 
@@ -339,13 +402,35 @@ pub fn generate(
 
     const t_pre0 = clock.uptimeUs();
     var pos: u32 = @intCast(common);
+    var aborted = false;
     while (pos < n_prompt) : (pos += 1) {
         _ = nixless_engine_forward(&engine_state, prompt_ids[pos], pos);
         kv_tokens[pos] = prompt_ids[pos];
+        kv_len = pos + 1;
+        if (on_poll) |poll| {
+            if (!poll(cb_ctx)) {
+                aborted = true;
+                break;
+            }
+        }
     }
-    kv_len = pos;
     const pre_us = clock.uptimeUs() - t_pre0;
-    if (n_prompt > common) last_prefill_x10 = rateX10(n_prompt - common, pre_us);
+    if (aborted) {
+        return .{
+            .prompt_tokens = n_prompt,
+            .completion_tokens = 0,
+            .text_len = 0,
+            .logprobs_steps = 0,
+            .finish_reason = "stop",
+            .aborted = true,
+            .prefill_us = pre_us,
+            .decode_us = 0,
+        };
+    }
+    if (n_prompt > common) {
+        last_prefill_x10 = rateX10(n_prompt - common, pre_us);
+        last_prefill_us = pre_us;
+    }
 
     var rng: u64 = if (params.seed == 0) 1 else params.seed;
     const max_gen: usize = @min(@min(@as(usize, params.max_tokens), out_ids.len), active_ctx - pos);
@@ -353,12 +438,40 @@ pub fn generate(
     const t_dec0 = clock.uptimeUs();
     var text_len: usize = 0;
     var gen_n: usize = 0;
+    var lp_steps: usize = 0;
     var finish_reason: []const u8 = "length";
-    var aborted = false;
     var piece_buf: [128]u8 = undefined;
 
     for (0..max_gen) |step| {
-        const next_id = nixless_engine_sample(&engine_state, params.temp_x1000, params.top_p_x1000, params.top_k, &rng);
+        const recent_window: usize = @min(kv_len, 64);
+        const recent_ptr: ?[*]const u32 = if (recent_window > 0) kv_tokens[kv_len - recent_window ..].ptr else null;
+        const next_id = nixless_engine_sample_ex(
+            &engine_state,
+            params.temp_x1000,
+            params.top_p_x1000,
+            params.top_k,
+            params.min_p_x1000,
+            params.rep_penalty_x1000,
+            recent_ptr,
+            recent_window,
+            &rng,
+        );
+
+        if (params.logprobs_top > 0) {
+            if (out_logprobs) |lp_buf| {
+                if (lp_steps < lp_buf.len) {
+                    const cnt = @min(nixless_engine_top_logprobs(
+                        &engine_state,
+                        params.logprobs_top,
+                        &lp_buf[lp_steps].ids,
+                        &lp_buf[lp_steps].lp_x10000,
+                    ), http.MAX_LOGPROBS_TOP);
+                    lp_buf[lp_steps].count = @intCast(cnt);
+                    lp_steps += 1;
+                }
+            }
+        }
+
         if (isStopToken(next_id)) {
             finish_reason = "stop";
             break;
@@ -386,13 +499,20 @@ pub fn generate(
 
         if (on_tok) |cb| {
             if (!hit_stop and piece.len > 0) {
-                if (!cb(on_tok_ctx, next_id, piece)) {
+                if (!cb(cb_ctx, next_id, piece)) {
                     aborted = true;
                     break;
                 }
             }
         }
         if (hit_stop) break;
+
+        if (on_poll) |poll| {
+            if (!poll(cb_ctx)) {
+                aborted = true;
+                break;
+            }
+        }
 
         if (step + 1 < max_gen and pos < active_ctx) {
             _ = nixless_engine_forward(&engine_state, next_id, pos);
@@ -406,12 +526,16 @@ pub fn generate(
     requests_total += 1;
     prompt_tokens_total += n_prompt;
     generated_tokens_total += gen_n;
-    if (gen_n > 0) last_decode_x10 = rateX10(gen_n, dec_us);
+    if (gen_n > 0) {
+        last_decode_x10 = rateX10(gen_n, dec_us);
+        last_decode_us = dec_us;
+    }
 
     return .{
         .prompt_tokens = n_prompt,
         .completion_tokens = gen_n,
         .text_len = text_len,
+        .logprobs_steps = lp_steps,
         .finish_reason = finish_reason,
         .aborted = aborted,
         .prefill_us = pre_us,

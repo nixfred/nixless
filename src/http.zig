@@ -12,6 +12,7 @@ pub const Request = struct {
     method: Method,
     path: []const u8,
     body: []const u8,
+    auth_token: []const u8,
     total_len: usize,
     close: bool,
 };
@@ -82,6 +83,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
     var content_len: usize = 0;
     var has_content_len = false;
     var close = std.mem.eql(u8, ver_s, "HTTP/1.0");
+    var auth_token: []const u8 = "";
 
     var pos = if (first_crlf < hdr_bytes.len) first_crlf + 2 else hdr_bytes.len;
     while (pos < hdr_bytes.len) {
@@ -101,12 +103,21 @@ pub fn parseRequest(buf: []const u8) ParseResult {
             if (asciiContainsIgnoreCase(val, "chunked")) return .{ .err = 411 };
             return .{ .err = 400 };
         } else if (asciiEqIgnoreCase(name, "Connection")) {
-            if (asciiContainsIgnoreCase(val, "close")) close = true;
+            if (asciiContainsIgnoreCase(val, "close")) {
+                close = true;
+            } else if (asciiContainsIgnoreCase(val, "keep-alive")) {
+                close = false;
+            }
+        } else if (asciiEqIgnoreCase(name, "Authorization")) {
+            if (val.len > 7 and asciiEqIgnoreCase(val[0..7], "Bearer ")) {
+                auth_token = trimWs(val[7..]);
+            }
         }
     }
 
     if (method == .post and !has_content_len) return .{ .err = 411 };
-    const total_len = std.math.add(usize, body_start, content_len) catch return .{ .err = 413 };
+    if (content_len > MAX_REQ_BYTES -| body_start) return .{ .err = 413 };
+    const total_len = body_start + content_len;
     if (total_len > MAX_REQ_BYTES) return .{ .err = 413 };
     if (buf.len < total_len) return .incomplete;
 
@@ -114,6 +125,7 @@ pub fn parseRequest(buf: []const u8) ParseResult {
         .method = method,
         .path = path,
         .body = buf[body_start..total_len],
+        .auth_token = auth_token,
         .total_len = total_len,
         .close = close,
     } };
@@ -185,6 +197,24 @@ pub const BufWriter = struct {
         self.dec(x10 % 10);
     }
 
+    /// Format a signed 4-decimal fixed-point integer (e.g. `-1234` -> `-0.1234`) without floats.
+    pub fn fixed4(self: *BufWriter, val_x10000: i32) void {
+        var mag: u64 = 0;
+        if (val_x10000 < 0) {
+            self.byte('-');
+            mag = @intCast(-@as(i64, val_x10000));
+        } else {
+            mag = @intCast(val_x10000);
+        }
+        self.dec(mag / 10000);
+        self.byte('.');
+        const frac = mag % 10000;
+        self.byte('0' + @as(u8, @intCast((frac / 1000) % 10)));
+        self.byte('0' + @as(u8, @intCast((frac / 100) % 10)));
+        self.byte('0' + @as(u8, @intCast((frac / 10) % 10)));
+        self.byte('0' + @as(u8, @intCast(frac % 10)));
+    }
+
     /// Write a JSON-quoted, properly escaped string (RFC 8259).
     pub fn jsonStr(self: *BufWriter, s: []const u8) void {
         const digits = "0123456789abcdef";
@@ -215,12 +245,17 @@ pub const BufWriter = struct {
 
 // --- Minimal RFC 8259 JSON parser (soft-float safe: parses decimals as x1000 integers) ---
 
+pub const MAX_LOGPROBS_TOP: usize = 16;
+
 pub const ApiParams = struct {
     prompt_len: usize = 0,
     max_tokens: u32 = 64,
     temp_x1000: u32 = 0, // 0 = greedy
     top_p_x1000: u32 = 1000, // 1.0
     top_k: u32 = 0,
+    min_p_x1000: u32 = 0, // 0 = disabled
+    rep_penalty_x1000: u32 = 1000, // 1.0 = disabled
+    logprobs_top: u32 = 0, // 0 = disabled, max 16
     seed: u64 = 1,
     stream: bool = false,
     return_token_ids: bool = false,
@@ -465,6 +500,18 @@ fn parseCommonField(c: *JsonCursor, key: []const u8, out: *ApiParams) ?bool {
         const v = c.readUint() orelse return false;
         out.top_k = @intCast(@min(v, 1024));
         return true;
+    } else if (std.mem.eql(u8, key, "min_p")) {
+        const v = c.readFixed1000() orelse return false;
+        out.min_p_x1000 = @min(v, 1000);
+        return true;
+    } else if (std.mem.eql(u8, key, "repetition_penalty")) {
+        const v = c.readFixed1000() orelse return false;
+        out.rep_penalty_x1000 = std.math.clamp(v, 100, 10_000);
+        return true;
+    } else if (std.mem.eql(u8, key, "logprobs_top")) {
+        const v = c.readUint() orelse return false;
+        out.logprobs_top = @intCast(@min(v, MAX_LOGPROBS_TOP));
+        return true;
     } else if (std.mem.eql(u8, key, "seed")) {
         const v = c.readUint() orelse return false;
         out.seed = v;
@@ -636,6 +683,7 @@ pub fn statusText(code: u16) []const u8 {
     return switch (code) {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         411 => "Length Required",
@@ -645,12 +693,13 @@ pub fn statusText(code: u16) []const u8 {
     };
 }
 
-/// Format a complete HTTP/1.1 response with `Content-Length` and `Connection: close`.
+/// Format a complete HTTP/1.1 response with `Content-Length` and keep-alive or close.
 pub fn formatHttpResponse(
     out: []u8,
     code: u16,
     content_type: []const u8,
     body: []const u8,
+    keep_alive: bool,
 ) []const u8 {
     var w = BufWriter.init(out);
     w.str("HTTP/1.1 ");
@@ -661,7 +710,7 @@ pub fn formatHttpResponse(
     w.str(content_type);
     w.str("\r\nContent-Length: ");
     w.dec(body.len);
-    w.str("\r\nConnection: close\r\n\r\n");
+    w.str(if (keep_alive) "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n" else "\r\nConnection: close\r\n\r\n");
     w.str(body);
     return w.written();
 }
@@ -676,12 +725,21 @@ pub fn formatErrorBody(out: []u8, message: []const u8, err_type: []const u8) []c
     return w.written();
 }
 
-pub const SSE_HEADERS =
+pub const SSE_HEADERS_CLOSE =
     "HTTP/1.1 200 OK\r\n" ++
     "Content-Type: text/event-stream\r\n" ++
     "Cache-Control: no-cache\r\n" ++
     "Transfer-Encoding: chunked\r\n" ++
     "Connection: close\r\n\r\n";
+
+pub const SSE_HEADERS_KEEPALIVE =
+    "HTTP/1.1 200 OK\r\n" ++
+    "Content-Type: text/event-stream\r\n" ++
+    "Cache-Control: no-cache\r\n" ++
+    "Transfer-Encoding: chunked\r\n" ++
+    "Connection: keep-alive\r\n\r\n";
+
+pub const SSE_HEADERS = SSE_HEADERS_CLOSE;
 
 /// Wrap `payload` into a single HTTP/1.1 chunk (`<hex>\r\n<payload>\r\n`).
 pub fn formatChunk(out: []u8, payload: []const u8) []const u8 {

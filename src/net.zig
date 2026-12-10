@@ -1,7 +1,11 @@
-//! Minimal zero-heap RFC network stack (PRD section 8, M4a):
+//! Minimal zero-heap RFC network stack (PRD section 8, M4a + M4b):
 //! Ethernet II, ARP (RFC 826), IPv4 (RFC 791), ICMP Echo (RFC 792),
-//! UDP + DHCP client (RFC 2131), and single-connection TCP server (RFC 9293).
-//! Transport-agnostic via `TxFn` so all parsers and state transitions run in host `zig build test`.
+//! UDP + DHCP client (RFC 2131), and multi-connection TCP server (RFC 9293 + RFC 6298):
+//! up to 16 concurrent connections, RTT-estimated RTO with Karn's algorithm & exponential
+//! backoff, fast retransmit, 4-segment out-of-order reassembly, zero-window probing,
+//! full FIN/RST state transitions, and HTTP/1.1 keep-alive idle timeouts.
+//! Transport-agnostic via `TxFn` + caller-supplied buffer arena so all state transitions
+//! run identically in host `zig build test` and bare-metal kernel.
 const std = @import("std");
 
 pub const ETH_HDR: usize = 14;
@@ -23,10 +27,28 @@ pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
 pub const LISTEN_PORT: u16 = 8080;
+pub const MAX_CONNS: usize = 16;
 pub const TCP_MSS: usize = 1460;
 pub const TCP_RX_CAP: usize = 65536;
-pub const RTO_US: u64 = 1_000_000; // 1 s fixed retransmit timeout (PRD 8 M4a)
-pub const MAX_RETRIES: u8 = 5;
+pub const TCP_TX_CAP: usize = 65536;
+pub const OOO_SLOTS: usize = 4;
+pub const MAX_IN_FLIGHT_MSS: usize = 4;
+
+pub const CONN_ARENA_STRIDE: usize = TCP_RX_CAP + TCP_TX_CAP + OOO_SLOTS * TCP_MSS;
+pub const ARENA_BYTES: usize = MAX_CONNS * CONN_ARENA_STRIDE;
+
+// RFC 6298 retransmit & connection lifecycle timers (microseconds)
+pub const RTO_INIT_US: u64 = 1_000_000;
+pub const RTO_MIN_US: u64 = 200_000;
+pub const RTO_MAX_US: u64 = 16_000_000;
+pub const RTO_US: u64 = RTO_INIT_US;
+pub const MAX_RETRIES: u8 = 8;
+pub const IDLE_TIMEOUT_US: u64 = 30_000_000;
+pub const FIN_WAIT_2_US: u64 = 5_000_000;
+pub const TIME_WAIT_US: u64 = 2_000_000;
+pub const ZWP_INIT_US: u64 = 250_000;
+pub const ZWP_MAX_US: u64 = 4_000_000;
+pub const ZWP_MAX_TRIES: u8 = 12;
 
 pub const BROADCAST_MAC = [6]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 pub const ZERO_IP = [4]u8{ 0, 0, 0, 0 };
@@ -185,10 +207,27 @@ const ArpEntry = struct {
 
 pub const DhcpState = enum { disabled, idle, discover_sent, request_sent, bound };
 
-pub const TcpState = enum { listen, syn_rcvd, established, fin_wait_1, close_wait, last_ack };
+pub const TcpState = enum {
+    closed,
+    syn_rcvd,
+    established,
+    close_wait,
+    fin_wait_1,
+    fin_wait_2,
+    closing,
+    last_ack,
+    time_wait,
+};
+
+const OooMeta = struct {
+    valid: bool = false,
+    seq: u32 = 0,
+    len: u16 = 0,
+};
 
 pub const TcpConn = struct {
-    state: TcpState = .listen,
+    state: TcpState = .closed,
+    generation: u64 = 0, // 64-bit monotonic generation bumped on every accept (zero ABA)
     peer_ip: [4]u8 = ZERO_IP,
     peer_mac: [6]u8 = [_]u8{0} ** 6,
     peer_port: u16 = 0,
@@ -200,34 +239,94 @@ pub const TcpConn = struct {
     peer_fin: bool = false,
     reset_seen: bool = false,
 
-    // In-order received payload buffer (M4a: single active connection, 64 KiB cap)
-    rx_buf: [TCP_RX_CAP]u8 = undefined,
+    // Arena-backed RX, TX, and OOO buffers (bound at Stack.init; zero kernel BSS bloat)
+    rx_buf: [*]u8 = undefined,
     rx_len: usize = 0,
+    tx_buf: [*]u8 = undefined,
+    tx_len: usize = 0, // total queued outbound payload bytes starting at snd_una
+    tx_sent: usize = 0, // bytes in tx_buf[0..tx_sent] currently transmitted in flight
+    ooo_buf: [*]u8 = undefined,
+    ooo: [OOO_SLOTS]OooMeta = [_]OooMeta{.{}} ** OOO_SLOTS,
+    ooo_fin_seen: bool = false,
+    ooo_fin_seq: u32 = 0,
 
-    // Unacknowledged outgoing segment for 1 s fixed RTO retransmit (PRD 8 M4a)
-    unacked_active: bool = false,
-    unacked_seq: u32 = 0,
-    unacked_flags: u8 = 0,
-    unacked_len: usize = 0,
-    unacked_buf: [TCP_MSS]u8 = undefined,
+    // Local close & FIN tracking
+    fin_queued: bool = false,
+    fin_sent: bool = false,
+    fin_acked: bool = false,
+
+    // RFC 6298 RTT/RTO estimator (Karn's algorithm + exponential backoff)
+    rtt_have: bool = false,
+    srtt_us: u64 = 0,
+    rttvar_us: u64 = 0,
+    rto_us: u64 = RTO_INIT_US,
+    rtt_timing: bool = false,
+    rtt_seq: u32 = 0,
+    rtt_start_us: u64 = 0,
+
+    // Retransmit timer & fast retransmit
+    retrans_active: bool = false,
     retrans_at_us: u64 = 0,
     retrans_tries: u8 = 0,
+    dup_acks: u8 = 0,
+    last_adv_wnd: u16 = 65535,
+
+    // Zero-window persist probing (RFC 9293 §3.8.6.1)
+    zwp_active: bool = false,
+    zwp_probe_sent: bool = false,
+    zwp_at_us: u64 = 0,
+    zwp_interval_us: u64 = ZWP_INIT_US,
+    zwp_tries: u8 = 0,
+
+    // Lifecycle timestamps
     last_activity_us: u64 = 0,
+    state_enter_us: u64 = 0,
+
+    pub fn bindArena(self: *TcpConn, slice: []u8) void {
+        self.rx_buf = slice[0..TCP_RX_CAP].ptr;
+        self.tx_buf = slice[TCP_RX_CAP .. TCP_RX_CAP + TCP_TX_CAP].ptr;
+        self.ooo_buf = slice[TCP_RX_CAP + TCP_TX_CAP .. CONN_ARENA_STRIDE].ptr;
+    }
 
     pub fn reset(self: *TcpConn) void {
-        self.state = .listen;
+        self.state = .closed;
         self.peer_ip = ZERO_IP;
         self.peer_port = 0;
         self.rx_len = 0;
+        self.tx_len = 0;
+        self.tx_sent = 0;
         self.peer_fin = false;
         self.reset_seen = false;
-        self.unacked_active = false;
-        self.unacked_len = 0;
+        self.fin_queued = false;
+        self.fin_sent = false;
+        self.fin_acked = false;
+        self.rtt_have = false;
+        self.srtt_us = 0;
+        self.rttvar_us = 0;
+        self.rto_us = RTO_INIT_US;
+        self.rtt_timing = false;
+        self.retrans_active = false;
         self.retrans_tries = 0;
+        self.dup_acks = 0;
+        self.last_adv_wnd = 65535;
+        self.zwp_active = false;
+        self.zwp_probe_sent = false;
+        self.zwp_interval_us = ZWP_INIT_US;
+        self.zwp_tries = 0;
+        self.ooo_fin_seen = false;
+        for (&self.ooo) |*o| o.valid = false;
+    }
+
+    pub fn isAliveForApp(self: *const TcpConn) bool {
+        return self.state == .established or self.state == .close_wait;
     }
 
     pub fn rxData(self: *const TcpConn) []const u8 {
         return self.rx_buf[0..self.rx_len];
+    }
+
+    pub fn txAvail(self: *const TcpConn) usize {
+        return TCP_TX_CAP - self.tx_len;
     }
 
     pub fn consumeRx(self: *TcpConn, n: usize) void {
@@ -238,6 +337,24 @@ pub const TcpConn = struct {
         const rem = self.rx_len - n;
         std.mem.copyForwards(u8, self.rx_buf[0..rem], self.rx_buf[n..self.rx_len]);
         self.rx_len = rem;
+    }
+
+    fn oooSlice(self: *TcpConn, idx: usize) []u8 {
+        const off = idx * TCP_MSS;
+        return self.ooo_buf[off .. off + TCP_MSS];
+    }
+
+    fn advertisedWnd(self: *const TcpConn) u16 {
+        const avail = TCP_RX_CAP - self.rx_len;
+        return @intCast(@min(avail, 65535));
+    }
+
+    fn effectiveMss(self: *const TcpConn) usize {
+        return @max(@as(usize, @min(self.peer_mss, TCP_MSS)), 536);
+    }
+
+    fn hasUnacked(self: *const TcpConn) bool {
+        return self.state == .syn_rcvd or self.tx_sent > 0 or (self.fin_sent and !self.fin_acked);
     }
 };
 
@@ -253,6 +370,7 @@ pub const Stack = struct {
     tx_frame: [1520]u8 = undefined,
     ip_id: u16 = 1,
     isn_seed: u32 = 0x4E49_5831,
+    next_gen: u64 = 1,
 
     arp: [16]ArpEntry = [_]ArpEntry{.{}} ** 16,
     arp_next: usize = 0,
@@ -266,9 +384,17 @@ pub const Stack = struct {
     dhcp_lease_s: u32 = 3600,
     dhcp_attempts: u32 = 0,
 
-    tcp: TcpConn = .{},
+    conns: [MAX_CONNS]TcpConn = [_]TcpConn{.{}} ** MAX_CONNS,
 
-    pub fn init(mac: [6]u8, tx_fn: TxFn, tx_ctx: usize, static_cfg: ?StaticCfg) Stack {
+    // Stats for /metrics
+    tcp_accepts: u64 = 0,
+    tcp_retransmits: u64 = 0,
+    tcp_rst_sent: u64 = 0,
+    tcp_zwp_sent: u64 = 0,
+    tcp_ooo_buffered: u64 = 0,
+
+    pub fn init(mac: [6]u8, tx_fn: TxFn, tx_ctx: usize, static_cfg: ?StaticCfg, arena: []u8) Stack {
+        std.debug.assert(arena.len >= ARENA_BYTES);
         var s: Stack = .{
             .mac = mac,
             .tx_fn = tx_fn,
@@ -276,6 +402,10 @@ pub const Stack = struct {
             .dhcp_xid = 0x4E49_0000 | (@as(u32, mac[4]) << 8) | mac[5],
             .isn_seed = 0x5A17_0000 | (@as(u32, mac[3]) << 16) | (@as(u32, mac[4]) << 8) | mac[5],
         };
+        for (&s.conns, 0..) |*c, i| {
+            const start = i * CONN_ARENA_STRIDE;
+            c.bindArena(arena[start .. start + CONN_ARENA_STRIDE]);
+        }
         if (static_cfg) |sc| {
             s.ip = sc.ip;
             s.mask = sc.mask;
@@ -287,6 +417,14 @@ pub const Stack = struct {
 
     pub fn hasIp(self: *const Stack) bool {
         return !isZeroIp(self.ip);
+    }
+
+    pub fn activeConnCount(self: *const Stack) usize {
+        var n: usize = 0;
+        for (&self.conns) |*c| {
+            if (c.state != .closed and c.state != .time_wait) n += 1;
+        }
+        return n;
     }
 
     fn arpLearn(self: *Stack, ip: [4]u8, mac: [6]u8) void {
@@ -392,13 +530,11 @@ pub const Stack = struct {
         wr32be(d[4..8], self.dhcp_xid);
         wr16be(d[10..12], 0x8000); // Broadcast flag
         @memcpy(d[28..34], &self.mac);
-        // Magic cookie
         d[236] = 99;
         d[237] = 130;
         d[238] = 83;
         d[239] = 99;
         var o: usize = 240;
-        // Option 53: DHCP Message Type
         d[o] = 53;
         d[o + 1] = 1;
         d[o + 2] = msg_type;
@@ -415,21 +551,19 @@ pub const Stack = struct {
             @memcpy(d[o + 2 .. o + 6], &sip);
             o += 6;
         }
-        // Option 55: Parameter Request List (subnet mask, router)
         d[o] = 55;
         d[o + 1] = 2;
         d[o + 2] = 1;
         d[o + 3] = 3;
         o += 4;
-        // Option 255: End
         d[o] = 255;
         o += 1;
 
         const dhcp_len = @max(o, 272);
         const udp_len = UDP_HDR + dhcp_len;
         var udp = self.tx_frame[udp_off .. udp_off + UDP_HDR];
-        wr16be(udp[0..2], 68); // client port
-        wr16be(udp[2..4], 67); // server port
+        wr16be(udp[0..2], 68);
+        wr16be(udp[2..4], 67);
         wr16be(udp[4..6], @intCast(udp_len));
         wr16be(udp[6..8], 0);
         const csum = transportChecksum(ZERO_IP, BROADCAST_IP, IP_PROTO_UDP, self.tx_frame[udp_off .. udp_off + udp_len]);
@@ -443,12 +577,12 @@ pub const Stack = struct {
         self.dhcp_state = .discover_sent;
         self.dhcp_attempts = 1;
         self.dhcp_retry_at_us = now_us + 1_000_000;
-        self.sendDhcp(1, null, null); // DHCPDISCOVER
+        self.sendDhcp(1, null, null);
     }
 
     fn handleDhcp(self: *Stack, payload: []const u8, now_us: u64) void {
         if (self.dhcp_state == .disabled or payload.len < 244) return;
-        if (payload[0] != 2) return; // BOOTREPLY
+        if (payload[0] != 2) return;
         if (rd32be(payload[4..8]) != self.dhcp_xid) return;
         if (!std.mem.eql(u8, payload[28..34], &self.mac)) return;
         if (payload[236] != 99 or payload[237] != 130 or payload[238] != 83 or payload[239] != 99) return;
@@ -466,8 +600,8 @@ pub const Stack = struct {
         while (o < payload.len) {
             const code = payload[o];
             o += 1;
-            if (code == 0) continue; // pad
-            if (code == 255) break; // end
+            if (code == 0) continue;
+            if (code == 255) break;
             if (o >= payload.len) break;
             const olen: usize = payload[o];
             o += 1;
@@ -494,14 +628,12 @@ pub const Stack = struct {
         }
 
         if (msg_type == 2 and self.dhcp_state == .discover_sent and !isZeroIp(yiaddr)) {
-            // DHCPOFFER -> send DHCPREQUEST
             self.dhcp_offered_ip = yiaddr;
             self.dhcp_server_ip = if (!isZeroIp(server_id)) server_id else gw;
             self.dhcp_state = .request_sent;
             self.dhcp_retry_at_us = now_us + 1_000_000;
             self.sendDhcp(3, yiaddr, if (!isZeroIp(self.dhcp_server_ip)) self.dhcp_server_ip else null);
         } else if (msg_type == 5 and (self.dhcp_state == .request_sent or self.dhcp_state == .bound) and !isZeroIp(yiaddr)) {
-            // DHCPACK -> bound
             self.ip = yiaddr;
             self.mask = mask;
             self.gw = gw;
@@ -512,7 +644,7 @@ pub const Stack = struct {
         }
     }
 
-    // --- TCP helpers (M4a, RFC 9293) ---
+    // --- TCP helpers (M4b, RFC 9293 + RFC 6298) ---
 
     fn sendTcpRaw(
         self: *Stack,
@@ -554,53 +686,351 @@ pub const Stack = struct {
         return self.sendIpv4InPlace(dst_mac, self.ip, dst_ip, IP_PROTO_TCP, tcp_len);
     }
 
-    fn tcpAdvertisedWnd(self: *const Stack) u16 {
-        const avail = TCP_RX_CAP - self.tcp.rx_len;
-        return @intCast(@min(avail, 65535));
+    fn sendRstFor(self: *Stack, src_mac: [6]u8, src_ip: [4]u8, src_port: u16, seq: u32, ack: u32, flags: u8, payload_len: usize) void {
+        if ((flags & TCP_RST) != 0) return;
+        const rst_seq = if ((flags & TCP_ACK) != 0) ack else 0;
+        const rst_ack = seq +% @as(u32, @intCast(payload_len)) +% @as(u32, if ((flags & (TCP_SYN | TCP_FIN)) != 0) 1 else 0);
+        const rst_flags: u8 = if ((flags & TCP_ACK) != 0) TCP_RST else (TCP_RST | TCP_ACK);
+        _ = self.sendTcpRaw(src_mac, src_ip, src_port, rst_seq, rst_ack, rst_flags, 0, &.{}, false);
+        self.tcp_rst_sent += 1;
     }
 
-    fn tcpAckNow(self: *Stack) void {
-        const mac = self.resolveMac(self.tcp.peer_ip, self.tcp.peer_mac) orelse self.tcp.peer_mac;
-        _ = self.sendTcpRaw(mac, self.tcp.peer_ip, self.tcp.peer_port, self.tcp.snd_nxt, self.tcp.rcv_nxt, TCP_ACK, self.tcpAdvertisedWnd(), &.{}, false);
-    }
-
-    /// Queue & transmit one TCP segment (up to MSS bytes) with 1 s RTO tracking.
-    /// Caller must ensure `self.tcp.unacked_active == false`.
-    pub fn tcpSendSegment(self: *Stack, data: []const u8, flags: u8, now_us: u64) bool {
-        if (self.tcp.unacked_active) return false;
-    if (self.tcp.state != .established and self.tcp.state != .close_wait and self.tcp.state != .syn_rcvd and self.tcp.state != .fin_wait_1 and self.tcp.state != .last_ack) return false;
-        if (data.len > TCP_MSS) return false;
-        const seq = self.tcp.snd_nxt;
-        const seq_inc: u32 = @intCast(data.len + @as(usize, if ((flags & (TCP_SYN | TCP_FIN)) != 0) 1 else 0));
-        self.tcp.snd_nxt +%= seq_inc;
-
-        if (seq_inc > 0) {
-            self.tcp.unacked_active = true;
-            self.tcp.unacked_seq = seq;
-            self.tcp.unacked_flags = flags;
-            self.tcp.unacked_len = data.len;
-            if (data.len > 0) @memcpy(self.tcp.unacked_buf[0..data.len], data);
-            self.tcp.retrans_at_us = now_us + RTO_US;
-            self.tcp.retrans_tries = 0;
-        }
-        self.tcp.last_activity_us = now_us;
-        const mac = self.resolveMac(self.tcp.peer_ip, self.tcp.peer_mac) orelse self.tcp.peer_mac;
-        return self.sendTcpRaw(mac, self.tcp.peer_ip, self.tcp.peer_port, seq, self.tcp.rcv_nxt, flags, self.tcpAdvertisedWnd(), data, (flags & TCP_SYN) != 0);
-    }
-
-    /// Initiate graceful close (FIN+ACK) once all payload segments have been ACKed.
-    pub fn tcpClose(self: *Stack, now_us: u64) void {
-        if (self.tcp.state == .established) {
-            self.tcp.state = .fin_wait_1;
-            _ = self.tcpSendSegment(&.{}, TCP_FIN | TCP_ACK, now_us);
-        } else if (self.tcp.state == .close_wait) {
-            self.tcp.state = .last_ack;
-            _ = self.tcpSendSegment(&.{}, TCP_FIN | TCP_ACK, now_us);
-        }
+    fn tcpAckConn(self: *Stack, c: *TcpConn) void {
+        const wnd = c.advertisedWnd();
+        c.last_adv_wnd = wnd;
+        const mac = self.resolveMac(c.peer_ip, c.peer_mac) orelse c.peer_mac;
+        _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_nxt, c.rcv_nxt, TCP_ACK, wnd, &.{}, false);
     }
 
     fn seqAfter(a: u32, b: u32) bool {
         return @as(i32, @bitCast(a -% b)) > 0;
+    }
+
+    fn seqBefore(a: u32, b: u32) bool {
+        return @as(i32, @bitCast(a -% b)) < 0;
+    }
+
+    /// Update RFC 6298 SRTT, RTTVAR, and RTO from a clean RTT sample `r_us`.
+    fn updateRtt(c: *TcpConn, r_us: u64) void {
+        if (!c.rtt_have) {
+            c.srtt_us = r_us;
+            c.rttvar_us = r_us / 2;
+            c.rtt_have = true;
+        } else {
+            const diff = if (c.srtt_us >= r_us) c.srtt_us - r_us else r_us - c.srtt_us;
+            c.rttvar_us = (3 * c.rttvar_us + diff) / 4;
+            c.srtt_us = (7 * c.srtt_us + r_us) / 8;
+        }
+        const k_rttvar = @max(@as(u64, 50_000), 4 * c.rttvar_us);
+        c.rto_us = std.math.clamp(c.srtt_us + k_rttvar, RTO_MIN_US, RTO_MAX_US);
+    }
+
+    /// Retransmit the earliest unacknowledged segment for connection `c`.
+    fn retransmitEarliest(self: *Stack, c: *TcpConn) void {
+        const mac = self.resolveMac(c.peer_ip, c.peer_mac) orelse c.peer_mac;
+        const wnd = c.advertisedWnd();
+        c.last_adv_wnd = wnd;
+        if (c.state == .syn_rcvd) {
+            _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, TCP_SYN | TCP_ACK, wnd, &.{}, true);
+        } else if (c.tx_sent > 0) {
+            const take = @min(c.tx_sent, c.effectiveMss());
+            const include_fin = (take == c.tx_sent and c.tx_sent == c.tx_len and c.fin_sent and !c.fin_acked);
+            const flags: u8 = TCP_ACK | TCP_PSH | (if (include_fin) TCP_FIN else 0);
+            _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, flags, wnd, c.tx_buf[0..take], false);
+        } else if (c.fin_sent and !c.fin_acked) {
+            _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, TCP_FIN | TCP_ACK, wnd, &.{}, false);
+        }
+        self.tcp_retransmits += 1;
+    }
+
+    /// Transmit queued outbound data and/or FIN for connection `c` respecting peer window & MSS.
+    pub fn tcpPumpTx(self: *Stack, slot: usize, now_us: u64) void {
+        const c = &self.conns[slot];
+        if (c.state != .established and c.state != .close_wait and c.state != .fin_wait_1 and c.state != .last_ack) return;
+        const mac = self.resolveMac(c.peer_ip, c.peer_mac) orelse c.peer_mac;
+        const mss = c.effectiveMss();
+
+        while (c.tx_sent < c.tx_len) {
+            if (c.peer_wnd == 0) {
+                if (c.tx_sent == 0 and !c.zwp_active) {
+                    c.zwp_active = true;
+                    c.zwp_probe_sent = false;
+                    c.zwp_interval_us = ZWP_INIT_US;
+                    c.zwp_tries = 0;
+                    c.zwp_at_us = now_us + c.zwp_interval_us;
+                }
+                return;
+            }
+            c.zwp_active = false;
+            c.zwp_probe_sent = false;
+            const max_flight = @min(@as(usize, c.peer_wnd), MAX_IN_FLIGHT_MSS * mss);
+            if (c.tx_sent >= max_flight) break;
+            const take = @min(@min(max_flight - c.tx_sent, c.tx_len - c.tx_sent), mss);
+            if (take == 0) break;
+
+            const seq = c.snd_una +% @as(u32, @intCast(c.tx_sent));
+            const is_last = (c.tx_sent + take == c.tx_len);
+            const include_fin = is_last and c.fin_queued and !c.fin_sent;
+            const flags: u8 = TCP_ACK | (if (is_last) TCP_PSH else 0) | (if (include_fin) TCP_FIN else 0);
+            const wnd = c.advertisedWnd();
+            c.last_adv_wnd = wnd;
+
+            if (!self.sendTcpRaw(mac, c.peer_ip, c.peer_port, seq, c.rcv_nxt, flags, wnd, c.tx_buf[c.tx_sent .. c.tx_sent + take], false)) break;
+
+            c.tx_sent += take;
+            c.snd_nxt = seq +% @as(u32, @intCast(take)) +% @as(u32, if (include_fin) 1 else 0);
+            if (include_fin) c.fin_sent = true;
+            c.last_activity_us = now_us;
+
+            if (!c.retrans_active) {
+                c.retrans_active = true;
+                c.retrans_at_us = now_us + c.rto_us;
+                c.retrans_tries = 0;
+            }
+            if (!c.rtt_timing) {
+                c.rtt_timing = true;
+                c.rtt_seq = c.snd_nxt;
+                c.rtt_start_us = now_us;
+            }
+        }
+
+        // Send standalone FIN once all queued data has been transmitted.
+        if (c.tx_sent == c.tx_len and c.fin_queued and !c.fin_sent) {
+            const seq = c.snd_nxt;
+            const wnd = c.advertisedWnd();
+            c.last_adv_wnd = wnd;
+            if (self.sendTcpRaw(mac, c.peer_ip, c.peer_port, seq, c.rcv_nxt, TCP_FIN | TCP_ACK, wnd, &.{}, false)) {
+                c.snd_nxt +%= 1;
+                c.fin_sent = true;
+                c.last_activity_us = now_us;
+                if (!c.retrans_active) {
+                    c.retrans_active = true;
+                    c.retrans_at_us = now_us + c.rto_us;
+                    c.retrans_tries = 0;
+                }
+            }
+        }
+    }
+
+    /// Queue outbound bytes onto connection `slot` and immediately pump TX within peer window.
+    pub fn tcpEnqueue(self: *Stack, slot: usize, data: []const u8, now_us: u64) bool {
+        if (slot >= MAX_CONNS) return false;
+        const c = &self.conns[slot];
+        if (!c.isAliveForApp() or c.fin_queued) return false;
+        if (data.len > c.txAvail()) return false;
+        if (data.len > 0) {
+            @memcpy(c.tx_buf[c.tx_len .. c.tx_len + data.len], data);
+            c.tx_len += data.len;
+        }
+        self.tcpPumpTx(slot, now_us);
+        return true;
+    }
+
+    /// Consume `n` RX bytes and send a window update ACK if buffer space opened significantly.
+    pub fn tcpConsumeRx(self: *Stack, slot: usize, n: usize) void {
+        if (slot >= MAX_CONNS) return;
+        const c = &self.conns[slot];
+        const prev_wnd = c.last_adv_wnd;
+        c.consumeRx(n);
+        const new_wnd = c.advertisedWnd();
+        if ((c.state == .established or c.state == .close_wait) and
+            ((prev_wnd < TCP_MSS and new_wnd >= TCP_MSS) or (new_wnd >= prev_wnd +| (4 * TCP_MSS))))
+        {
+            self.tcpAckConn(c);
+        }
+    }
+
+    /// Initiate graceful close (queues FIN after any buffered TX data).
+    pub fn tcpClose(self: *Stack, slot: usize, now_us: u64) void {
+        if (slot >= MAX_CONNS) return;
+        const c = &self.conns[slot];
+        switch (c.state) {
+            .established => {
+                c.fin_queued = true;
+                c.state = .fin_wait_1;
+                c.state_enter_us = now_us;
+                self.tcpPumpTx(slot, now_us);
+            },
+            .close_wait => {
+                c.fin_queued = true;
+                c.state = .last_ack;
+                c.state_enter_us = now_us;
+                self.tcpPumpTx(slot, now_us);
+            },
+            .syn_rcvd => self.tcpAbort(slot),
+            else => {},
+        }
+    }
+
+    /// Immediately abort a connection with RST and release its slot.
+    pub fn tcpAbort(self: *Stack, slot: usize) void {
+        if (slot >= MAX_CONNS) return;
+        const c = &self.conns[slot];
+        if (c.state != .closed and c.state != .time_wait) {
+            const mac = self.resolveMac(c.peer_ip, c.peer_mac) orelse c.peer_mac;
+            _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_nxt, c.rcv_nxt, TCP_RST | TCP_ACK, 0, &.{}, false);
+            self.tcp_rst_sent += 1;
+        }
+        c.reset();
+    }
+
+    fn findConn(self: *const Stack, ip: [4]u8, port: u16) ?usize {
+        for (&self.conns, 0..) |*c, i| {
+            if (c.state != .closed and ipEq(c.peer_ip, ip) and c.peer_port == port) return i;
+        }
+        return null;
+    }
+
+    fn allocConnSlot(self: *Stack) ?usize {
+        // First look for a genuinely closed slot.
+        for (&self.conns, 0..) |*c, i| {
+            if (c.state == .closed) return i;
+        }
+        // Otherwise evict the oldest TIME_WAIT slot so rapid sequential connections never stall.
+        var oldest_tw: ?usize = null;
+        var oldest_ts: u64 = std.math.maxInt(u64);
+        for (&self.conns, 0..) |*c, i| {
+            if (c.state == .time_wait and c.state_enter_us < oldest_ts) {
+                oldest_ts = c.state_enter_us;
+                oldest_tw = i;
+            }
+        }
+        if (oldest_tw) |idx| {
+            self.conns[idx].reset();
+            return idx;
+        }
+        // Fallback: evict oldest FIN_WAIT_2 slot (all our data + FIN already ACKed by peer).
+        var oldest_fw2: ?usize = null;
+        oldest_ts = std.math.maxInt(u64);
+        for (&self.conns, 0..) |*c, i| {
+            if (c.state == .fin_wait_2 and c.state_enter_us < oldest_ts) {
+                oldest_ts = c.state_enter_us;
+                oldest_fw2 = i;
+            }
+        }
+        if (oldest_fw2) |idx| {
+            self.conns[idx].reset();
+            return idx;
+        }
+        return null;
+    }
+
+    fn acceptSyn(self: *Stack, slot: usize, src_mac: [6]u8, src_ip: [4]u8, src_port: u16, seq: u32, wnd: u16, seg: []const u8, data_off: usize, now_us: u64) void {
+        const c = &self.conns[slot];
+        c.reset();
+        c.generation = self.next_gen;
+        self.next_gen +%= 1;
+        if (self.next_gen == 0) self.next_gen = 1;
+
+        c.peer_ip = src_ip;
+        c.peer_mac = src_mac;
+        c.peer_port = src_port;
+        c.rcv_nxt = seq +% 1;
+        self.isn_seed +%= 0x0101_0001 ^ @as(u32, @truncate(now_us)) ^ @as(u32, src_port);
+        c.snd_una = self.isn_seed;
+        c.snd_nxt = self.isn_seed +% 1;
+        c.peer_wnd = wnd;
+        c.peer_mss = TCP_MSS;
+        var opt: usize = TCP_HDR;
+        while (opt < data_off) {
+            const kind = seg[opt];
+            if (kind == 0) break;
+            if (kind == 1) {
+                opt += 1;
+                continue;
+            }
+            if (opt + 1 >= data_off) break;
+            const olen = seg[opt + 1];
+            if (olen < 2 or opt + olen > data_off) break;
+            if (kind == 2 and olen == 4) {
+                const m = rd16be(seg[opt + 2 .. opt + 4]);
+                if (m >= 536) c.peer_mss = @min(m, TCP_MSS);
+            }
+            opt += olen;
+        }
+        c.state = .syn_rcvd;
+        c.last_activity_us = now_us;
+        c.state_enter_us = now_us;
+        c.retrans_active = true;
+        c.retrans_at_us = now_us + c.rto_us;
+        c.retrans_tries = 0;
+        c.rtt_timing = true;
+        c.rtt_seq = c.snd_nxt;
+        c.rtt_start_us = now_us;
+        self.tcp_accepts += 1;
+
+        const adv = c.advertisedWnd();
+        c.last_adv_wnd = adv;
+        const mac = self.resolveMac(c.peer_ip, c.peer_mac) orelse c.peer_mac;
+        _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, TCP_SYN | TCP_ACK, adv, &.{}, true);
+    }
+
+    /// Drain contiguous buffered out-of-order segments into `c.rx_buf`.
+    fn drainOoo(c: *TcpConn) void {
+        while (true) {
+            var progressed = false;
+            for (&c.ooo, 0..) |*meta, i| {
+                if (!meta.valid) continue;
+                const behind = c.rcv_nxt -% meta.seq;
+                if (behind < 0x8000_0000) {
+                    const overlap: usize = behind;
+                    const seg_len: usize = meta.len;
+                    if (overlap < seg_len) {
+                        const src = c.oooSlice(i)[overlap..seg_len];
+                        const space = TCP_RX_CAP - c.rx_len;
+                        const take = @min(src.len, space);
+                        if (take > 0) {
+                            @memcpy(c.rx_buf[c.rx_len .. c.rx_len + take], src[0..take]);
+                            c.rx_len += take;
+                            c.rcv_nxt +%= @intCast(take);
+                            progressed = true;
+                        }
+                        if (take < src.len) continue; // keep remaining until space opens
+                    }
+                    meta.valid = false;
+                    progressed = true;
+                }
+            }
+            if (!progressed) break;
+        }
+    }
+
+    fn applyPeerFin(self: *Stack, c: *TcpConn, now_us: u64) bool {
+        c.rcv_nxt +%= 1;
+        c.peer_fin = true;
+        c.ooo_fin_seen = false;
+        switch (c.state) {
+            .established => {
+                c.state = .close_wait;
+                c.state_enter_us = now_us;
+                return false;
+            },
+            .fin_wait_1 => {
+                if (c.fin_acked) {
+                    c.state = .time_wait;
+                    c.state_enter_us = now_us;
+                    c.retrans_active = false;
+                } else {
+                    c.state = .closing;
+                    c.state_enter_us = now_us;
+                }
+                self.tcpAckConn(c);
+                return true;
+            },
+            .fin_wait_2 => {
+                c.state = .time_wait;
+                c.state_enter_us = now_us;
+                c.retrans_active = false;
+                self.tcpAckConn(c);
+                return true;
+            },
+            .time_wait => {
+                c.state_enter_us = now_us;
+                self.tcpAckConn(c);
+                return true;
+            },
+            else => return false,
+        }
     }
 
     fn handleTcp(self: *Stack, src_mac: [6]u8, src_ip: [4]u8, seg: []const u8, now_us: u64) void {
@@ -617,155 +1047,249 @@ pub const Stack = struct {
         if (data_off < TCP_HDR or data_off > seg.len) return;
         const payload = seg[data_off..];
 
-        // Wrong port -> RST (unless incoming packet is already RST).
         if (dst_port != self.listen_port) {
-            if ((flags & TCP_RST) == 0) {
-                const rst_seq = if ((flags & TCP_ACK) != 0) ack else 0;
-                const rst_ack = seq +% @as(u32, @intCast(payload.len)) +% @as(u32, if ((flags & (TCP_SYN | TCP_FIN)) != 0) 1 else 0);
-                _ = self.sendTcpRaw(src_mac, src_ip, src_port, rst_seq, rst_ack, if ((flags & TCP_ACK) != 0) TCP_RST else (TCP_RST | TCP_ACK), 0, &.{}, false);
-            }
+            self.sendRstFor(src_mac, src_ip, src_port, seq, ack, flags, payload.len);
             return;
         }
 
-        // Check if segment belongs to active connection.
-        const matches_active = self.tcp.state != .listen and ipEq(self.tcp.peer_ip, src_ip) and self.tcp.peer_port == src_port;
-
-        if (!matches_active) {
-            if (self.tcp.state == .listen and (flags & TCP_SYN) != 0 and (flags & (TCP_ACK | TCP_RST)) == 0) {
-                self.tcp.reset();
-                self.tcp.peer_ip = src_ip;
-                self.tcp.peer_mac = src_mac;
-                self.tcp.peer_port = src_port;
-                self.tcp.rcv_nxt = seq +% 1;
-                self.isn_seed +%= 0x0101_0001 ^ @as(u32, @truncate(now_us));
-                self.tcp.snd_una = self.isn_seed;
-                self.tcp.snd_nxt = self.isn_seed;
-                self.tcp.peer_wnd = wnd;
-                self.tcp.peer_mss = TCP_MSS;
-                // Parse optional MSS option.
-                var opt: usize = TCP_HDR;
-                while (opt < data_off) {
-                    const kind = seg[opt];
-                    if (kind == 0) break;
-                    if (kind == 1) {
-                        opt += 1;
-                        continue;
-                    }
-                    if (opt + 1 >= data_off) break;
-                    const olen = seg[opt + 1];
-                    if (olen < 2 or opt + olen > data_off) break;
-                    if (kind == 2 and olen == 4) {
-                        const m = rd16be(seg[opt + 2 .. opt + 4]);
-                        if (m >= 536) self.tcp.peer_mss = @min(m, TCP_MSS);
-                    }
-                    opt += olen;
+        const slot_opt = self.findConn(src_ip, src_port);
+        if (slot_opt == null) {
+            if ((flags & TCP_SYN) != 0 and (flags & (TCP_ACK | TCP_RST)) == 0) {
+                if (self.allocConnSlot()) |slot| {
+                    self.acceptSyn(slot, src_mac, src_ip, src_port, seq, wnd, seg, data_off, now_us);
+                } else {
+                    // All 16 slots busy -> polite RST
+                    self.sendRstFor(src_mac, src_ip, src_port, seq, ack, flags, payload.len);
                 }
-                self.tcp.state = .syn_rcvd;
-                _ = self.tcpSendSegment(&.{}, TCP_SYN | TCP_ACK, now_us);
-            } else if ((flags & TCP_RST) == 0) {
-                // Busy or stray segment -> polite RST.
-                const rst_seq = if ((flags & TCP_ACK) != 0) ack else 0;
-                const rst_ack = seq +% @as(u32, @intCast(payload.len)) +% @as(u32, if ((flags & (TCP_SYN | TCP_FIN)) != 0) 1 else 0);
-                _ = self.sendTcpRaw(src_mac, src_ip, src_port, rst_seq, rst_ack, if ((flags & TCP_ACK) != 0) TCP_RST else (TCP_RST | TCP_ACK), 0, &.{}, false);
+            } else {
+                self.sendRstFor(src_mac, src_ip, src_port, seq, ack, flags, payload.len);
             }
             return;
         }
 
-        // Active connection event.
-        self.tcp.peer_mac = src_mac;
-        self.tcp.peer_wnd = wnd;
-        self.tcp.last_activity_us = now_us;
+        const slot = slot_opt.?;
+        const c = &self.conns[slot];
+        c.peer_mac = src_mac;
 
-        if ((flags & TCP_RST) != 0) {
-            self.tcp.reset_seen = true;
-            self.tcp.reset();
-            return;
-        }
-
-        // Process ACK advancement.
-        if ((flags & TCP_ACK) != 0 and seqAfter(ack, self.tcp.snd_una) and !seqAfter(ack, self.tcp.snd_nxt)) {
-            self.tcp.snd_una = ack;
-            if (self.tcp.unacked_active and self.tcp.snd_una == self.tcp.snd_nxt) {
-                self.tcp.unacked_active = false;
-                self.tcp.unacked_len = 0;
-                self.tcp.retrans_tries = 0;
-            }
-            if (self.tcp.state == .syn_rcvd and self.tcp.snd_una == self.tcp.snd_nxt) {
-                self.tcp.state = .established;
-            } else if (self.tcp.state == .last_ack and self.tcp.snd_una == self.tcp.snd_nxt) {
-                self.tcp.reset();
+        // Handle TIME_WAIT: fresh SYN recycles the slot immediately; stray FIN gets re-ACKed.
+        if (c.state == .time_wait) {
+            if ((flags & TCP_RST) != 0) {
+                c.reset();
                 return;
-            } else if (self.tcp.state == .fin_wait_1 and self.tcp.snd_una == self.tcp.snd_nxt) {
-                // Our FIN was ACKed; if peer also sent FIN we're done.
-                if (self.tcp.peer_fin) {
-                    self.tcp.reset();
-                    return;
-                }
             }
-        }
-
-        // Duplicate SYN during syn_rcvd: resend SYN+ACK.
-        if (self.tcp.state == .syn_rcvd and (flags & TCP_SYN) != 0) {
-            const mac = self.resolveMac(self.tcp.peer_ip, self.tcp.peer_mac) orelse self.tcp.peer_mac;
-            _ = self.sendTcpRaw(mac, self.tcp.peer_ip, self.tcp.peer_port, self.tcp.unacked_seq, self.tcp.rcv_nxt, TCP_SYN | TCP_ACK, self.tcpAdvertisedWnd(), &.{}, true);
+            if ((flags & TCP_SYN) != 0 and (flags & TCP_ACK) == 0) {
+                self.acceptSyn(slot, src_mac, src_ip, src_port, seq, wnd, seg, data_off, now_us);
+                return;
+            }
+            if ((flags & TCP_FIN) != 0) {
+                c.state_enter_us = now_us;
+                self.tcpAckConn(c);
+            }
             return;
         }
 
-        if (self.tcp.state != .established and self.tcp.state != .fin_wait_1 and self.tcp.state != .close_wait) return;
+        // Handle RST (verify sequence plausibility per RFC 9293 §3.10.7.4).
+        if ((flags & TCP_RST) != 0) {
+            const dist = seq -% c.rcv_nxt;
+            const valid_rst = if (c.state == .syn_rcvd)
+                (seq == c.rcv_nxt or ((flags & TCP_ACK) != 0 and ack == c.snd_nxt))
+            else
+                (dist <= TCP_RX_CAP or (c.rcv_nxt -% seq) <= TCP_MSS);
+            if (valid_rst) {
+                c.reset_seen = true;
+                c.reset();
+            }
+            return;
+        }
 
-        // In-order payload delivery (PRD 8 M4a: drop out-of-order segments; peer retransmits).
-        // Use unsigned wrap distance so seq == rcv_nxt + 2^31 never overflows signed negation.
+        c.last_activity_us = now_us;
+        const prev_peer_wnd = c.peer_wnd;
+        c.peer_wnd = wnd;
+
+        // Duplicate SYN in syn_rcvd -> resend SYN+ACK; SYN in established -> challenge ACK.
+        if ((flags & TCP_SYN) != 0) {
+            if (c.state == .syn_rcvd and seq +% 1 == c.rcv_nxt) {
+                self.retransmitEarliest(c);
+                return;
+            }
+            self.tcpAckConn(c);
+            return;
+        }
+
+        // Process ACK advancement + RFC 6298 RTT + zero-window recovery + fast retransmit.
+        if ((flags & TCP_ACK) != 0) {
+            // Special case: 1-byte zero-window probe accepted by peer!
+            if (c.zwp_probe_sent and c.tx_sent == 0 and c.tx_len > 0 and ack == c.snd_una +% 1) {
+                c.zwp_probe_sent = false;
+                c.snd_una = ack;
+                if (seqBefore(c.snd_nxt, ack)) c.snd_nxt = ack;
+                const rem = c.tx_len - 1;
+                if (rem > 0) std.mem.copyForwards(u8, c.tx_buf[0..rem], c.tx_buf[1..c.tx_len]);
+                c.tx_len = rem;
+                c.dup_acks = 0;
+            } else if (seqAfter(ack, c.snd_una) and !seqAfter(ack, c.snd_nxt)) {
+                const acked: usize = ack -% c.snd_una;
+                c.snd_una = ack;
+                c.dup_acks = 0;
+
+                // RFC 6298 RTT sample (Karn's algorithm: only when no retransmit occurred)
+                if (c.rtt_timing and !seqBefore(ack, c.rtt_seq)) {
+                    if (c.retrans_tries == 0 and now_us >= c.rtt_start_us) {
+                        updateRtt(c, now_us - c.rtt_start_us);
+                    }
+                    c.rtt_timing = false;
+                }
+
+                if (c.state == .syn_rcvd) {
+                    if (c.snd_una == c.snd_nxt) {
+                        c.state = .established;
+                        c.state_enter_us = now_us;
+                        c.retrans_active = false;
+                        c.retrans_tries = 0;
+                    }
+                } else {
+                    const data_acked = @min(acked, c.tx_sent);
+                    if (data_acked > 0) {
+                        const rem = c.tx_len - data_acked;
+                        if (rem > 0) {
+                            std.mem.copyForwards(u8, c.tx_buf[0..rem], c.tx_buf[data_acked..c.tx_len]);
+                        }
+                        c.tx_len = rem;
+                        c.tx_sent -= data_acked;
+                    }
+                    if (acked > data_acked and c.fin_sent) {
+                        c.fin_acked = true;
+                    }
+                    if (!c.hasUnacked()) {
+                        c.retrans_active = false;
+                        c.retrans_tries = 0;
+                    } else {
+                        c.retrans_at_us = now_us + c.rto_us;
+                        c.retrans_tries = 0;
+                    }
+                    // State transitions driven by FIN ACK
+                    if (c.fin_acked) {
+                        switch (c.state) {
+                            .last_ack => {
+                                c.reset();
+                                return;
+                            },
+                            .fin_wait_1 => {
+                                c.state = if (c.peer_fin) .time_wait else .fin_wait_2;
+                                c.state_enter_us = now_us;
+                            },
+                            .closing => {
+                                c.state = .time_wait;
+                                c.state_enter_us = now_us;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            } else if (ack == c.snd_una and payload.len == 0 and (flags & TCP_FIN) == 0 and c.tx_sent > 0 and wnd == prev_peer_wnd) {
+                // Duplicate ACK detection -> fast retransmit on 3rd dup ACK
+                c.dup_acks +|= 1;
+                if (c.dup_acks == 3) {
+                    c.rtt_timing = false;
+                    self.retransmitEarliest(c);
+                    c.retrans_at_us = now_us + c.rto_us;
+                }
+            }
+
+            // If peer opened window from 0 -> >0, clear ZWP and resume TX immediately.
+            if (wnd > 0 and c.zwp_active) {
+                c.zwp_active = false;
+                c.zwp_probe_sent = false;
+                c.zwp_tries = 0;
+                c.zwp_interval_us = ZWP_INIT_US;
+            }
+            if (c.tx_len > c.tx_sent or (c.fin_queued and !c.fin_sent)) {
+                self.tcpPumpTx(slot, now_us);
+            }
+        }
+
+        if (c.state != .established and c.state != .fin_wait_1 and c.state != .fin_wait_2 and c.state != .close_wait) return;
+
+        // Payload delivery with unsigned wrap-safe distance + 4-slot OOO reassembly.
         var need_ack = false;
         if (payload.len > 0) {
-            const behind = self.tcp.rcv_nxt -% seq;
+            const behind = c.rcv_nxt -% seq;
             if (behind == 0) {
-                const space = TCP_RX_CAP - self.tcp.rx_len;
+                const space = TCP_RX_CAP - c.rx_len;
                 const take = @min(payload.len, space);
                 if (take > 0) {
-                    @memcpy(self.tcp.rx_buf[self.tcp.rx_len .. self.tcp.rx_len + take], payload[0..take]);
-                    self.tcp.rx_len += take;
-                    self.tcp.rcv_nxt +%= @intCast(take);
+                    @memcpy(c.rx_buf[c.rx_len .. c.rx_len + take], payload[0..take]);
+                    c.rx_len += take;
+                    c.rcv_nxt +%= @intCast(take);
+                    drainOoo(c);
                 }
                 need_ack = true;
             } else if (behind < 0x8000_0000) {
-                // Partial overlap from a retransmit: accept the fresh tail if any.
+                // Retransmit or partial overlap
                 const overlap: usize = behind;
                 if (overlap < payload.len) {
                     const fresh = payload[overlap..];
-                    const space = TCP_RX_CAP - self.tcp.rx_len;
+                    const space = TCP_RX_CAP - c.rx_len;
                     const take = @min(fresh.len, space);
                     if (take > 0) {
-                        @memcpy(self.tcp.rx_buf[self.tcp.rx_len .. self.tcp.rx_len + take], fresh[0..take]);
-                        self.tcp.rx_len += take;
-                        self.tcp.rcv_nxt +%= @intCast(take);
+                        @memcpy(c.rx_buf[c.rx_len .. c.rx_len + take], fresh[0..take]);
+                        c.rx_len += take;
+                        c.rcv_nxt +%= @intCast(take);
+                        drainOoo(c);
                     }
                 }
                 need_ack = true;
             } else {
-                // Out-of-order (ahead): drop and send dup-ACK for rcv_nxt.
+                // Out-of-order (ahead): buffer up to 4 MSS-sized segments within receive window.
+                const ahead = seq -% c.rcv_nxt;
+                if (ahead > 0 and ahead < TCP_RX_CAP and payload.len <= TCP_MSS) {
+                    var stored = false;
+                    for (&c.ooo) |*meta| {
+                        if (meta.valid and meta.seq == seq) {
+                            stored = true; // duplicate OOO segment
+                            break;
+                        }
+                    }
+                    if (!stored) {
+                        for (&c.ooo, 0..) |*meta, i| {
+                            if (!meta.valid) {
+                                @memcpy(c.oooSlice(i)[0..payload.len], payload);
+                                meta.valid = true;
+                                meta.seq = seq;
+                                meta.len = @intCast(payload.len);
+                                self.tcp_ooo_buffered += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
                 need_ack = true;
             }
         }
 
-        // Handle FIN only when in sequence.
+        // FIN handling (supports both in-order FIN and deferred OOO FIN once gap closes).
         const seg_end_seq = seq +% @as(u32, @intCast(payload.len));
-        if ((flags & TCP_FIN) != 0 and seg_end_seq == self.tcp.rcv_nxt) {
-            self.tcp.rcv_nxt +%= 1;
-            self.tcp.peer_fin = true;
-            need_ack = true;
-            if (self.tcp.state == .established) {
-                self.tcp.state = .close_wait;
-            } else if (self.tcp.state == .fin_wait_1) {
-                self.tcpAckNow();
-                if (!self.tcp.unacked_active) self.tcp.reset();
-                return;
+        if ((flags & TCP_FIN) != 0 and !c.peer_fin) {
+            if (seg_end_seq == c.rcv_nxt) {
+                if (self.applyPeerFin(c, now_us)) return;
+                need_ack = true;
+            } else {
+                const ahead_fin = seg_end_seq -% c.rcv_nxt;
+                if (ahead_fin > 0 and ahead_fin < TCP_RX_CAP) {
+                    c.ooo_fin_seen = true;
+                    c.ooo_fin_seq = seg_end_seq;
+                }
             }
         }
+        if (c.ooo_fin_seen and !c.peer_fin and c.rcv_nxt == c.ooo_fin_seq) {
+            if (self.applyPeerFin(c, now_us)) return;
+            need_ack = true;
+        }
 
-        if (need_ack) self.tcpAckNow();
+        if (need_ack) self.tcpAckConn(c);
     }
 
-    // --- Main RX frame entry & periodic timer tick ---
+    // --- Main RX frame entry & timer tick ---
 
     /// Process one incoming Ethernet frame. Never panics on malformed or hostile input.
     pub fn onFrame(self: *Stack, frame: []const u8, now_us: u64) void {
@@ -799,7 +1323,6 @@ pub const Stack = struct {
         if (ver != 4 or ihl < IPV4_HDR or ihl > body.len) return;
         const total_len: usize = rd16be(body[2..4]);
         if (total_len < ihl or total_len > body.len) return;
-        // Drop IP fragments (PRD section 8: MF bit or non-zero fragment offset).
         const frag = rd16be(body[6..8]);
         if ((frag & 0x3FFF) != 0) return;
         if (ipv4Checksum(body[0..ihl]) != 0) return;
@@ -809,7 +1332,7 @@ pub const Stack = struct {
         const dst_ip = body[16..20].*;
         const ip_payload = body[ihl..total_len];
 
-        // Learn ARP only from unicast packets on our local subnet (prevents off-subnet spoofing).
+        // Learn ARP only from unicast packets on our local subnet.
         if (self.hasIp() and !isZeroIp(src_ip) and src_ip[0] < 224) {
             var on_subnet = true;
             for (0..4) |i| {
@@ -841,11 +1364,10 @@ pub const Stack = struct {
             if (ip_payload.len < 8) return;
             if (ipv4Checksum(ip_payload) != 0) return;
             if (ip_payload[0] == 8 and ip_payload[1] == 0) {
-                // ICMP Echo Request -> Echo Reply
                 const off = ETH_HDR + IPV4_HDR;
                 if (off + ip_payload.len > self.tx_frame.len) return;
                 @memcpy(self.tx_frame[off .. off + ip_payload.len], ip_payload);
-                self.tx_frame[off] = 0; // Echo Reply
+                self.tx_frame[off] = 0;
                 self.tx_frame[off + 2] = 0;
                 self.tx_frame[off + 3] = 0;
                 wr16be(self.tx_frame[off + 2 .. off + 4], ipv4Checksum(self.tx_frame[off .. off + ip_payload.len]));
@@ -859,8 +1381,13 @@ pub const Stack = struct {
         }
     }
 
-    /// Drive DHCP retries/renewals and TCP 1 s retransmits/timeouts.
-    /// Returns microseconds until next timer deadline (or null when completely idle -> HLT forever until RX IRQ).
+    fn minDeadline(cur: ?u64, cand: u64) u64 {
+        return if (cur) |v| @min(v, cand) else cand;
+    }
+
+    /// Drive DHCP retries/renewals and all 16 TCP connection timers (RFC 6298 RTO,
+    /// zero-window probing, keep-alive idle timeouts, FIN_WAIT_2 & TIME_WAIT cleanup).
+    /// Returns microseconds until next timer deadline (or null when completely idle -> HLT forever).
     pub fn onTick(self: *Stack, now_us: u64) ?u64 {
         var next_us: ?u64 = null;
 
@@ -869,22 +1396,18 @@ pub const Stack = struct {
             .disabled => {},
             .idle => {
                 self.dhcpStart(now_us);
-                next_us = 1_000_000;
+                next_us = minDeadline(next_us, 1_000_000);
             },
             .discover_sent, .request_sent => {
                 if (now_us >= self.dhcp_retry_at_us) {
                     self.dhcp_attempts += 1;
                     const backoff_s: u64 = @min(@as(u64, 1) << @intCast(@min(self.dhcp_attempts, 4)), 15);
                     self.dhcp_retry_at_us = now_us + backoff_s * 1_000_000;
-                    if (self.dhcp_state == .discover_sent) {
-                        self.sendDhcp(1, null, null);
-                    } else {
-                        self.dhcp_state = .discover_sent;
-                        self.sendDhcp(1, null, null);
-                    }
-                    next_us = backoff_s * 1_000_000;
+                    self.dhcp_state = .discover_sent;
+                    self.sendDhcp(1, null, null);
+                    next_us = minDeadline(next_us, backoff_s * 1_000_000);
                 } else {
-                    next_us = self.dhcp_retry_at_us - now_us;
+                    next_us = minDeadline(next_us, self.dhcp_retry_at_us - now_us);
                 }
             },
             .bound => {
@@ -892,48 +1415,81 @@ pub const Stack = struct {
                     self.dhcp_state = .request_sent;
                     self.dhcp_retry_at_us = now_us + 2_000_000;
                     self.sendDhcp(3, self.ip, if (!isZeroIp(self.dhcp_server_ip)) self.dhcp_server_ip else null);
-                    next_us = 2_000_000;
+                    next_us = minDeadline(next_us, 2_000_000);
                 }
-                // Note: while bound and far from T1 renew, leave next_us null if no TCP activity
-                // so the BSP stays in deep HLT with ~0% idle CPU (PRD 0b).
             },
         }
 
-        // TCP retransmit & stale-connection guard
-        if (self.tcp.state != .listen) {
-            if (self.tcp.unacked_active) {
-                if (now_us >= self.tcp.retrans_at_us) {
-                    if (self.tcp.retrans_tries >= MAX_RETRIES) {
-                        self.tcp.reset();
-                    } else {
-                        self.tcp.retrans_tries += 1;
-                        self.tcp.retrans_at_us = now_us + RTO_US;
-                        const mac = self.resolveMac(self.tcp.peer_ip, self.tcp.peer_mac) orelse self.tcp.peer_mac;
-                        _ = self.sendTcpRaw(
-                            mac,
-                            self.tcp.peer_ip,
-                            self.tcp.peer_port,
-                            self.tcp.unacked_seq,
-                            self.tcp.rcv_nxt,
-                            self.tcp.unacked_flags,
-                            self.tcpAdvertisedWnd(),
-                            self.tcp.unacked_buf[0..self.tcp.unacked_len],
-                            (self.tcp.unacked_flags & TCP_SYN) != 0,
-                        );
-                        const rem = RTO_US;
-                        next_us = if (next_us) |cur| @min(cur, rem) else rem;
-                    }
+        // Per-connection TCP timers
+        for (&self.conns, 0..) |*c, slot| {
+            if (c.state == .closed) continue;
+
+            if (c.state == .time_wait) {
+                if (now_us -| c.state_enter_us >= TIME_WAIT_US) {
+                    c.reset();
                 } else {
-                    const rem = self.tcp.retrans_at_us - now_us;
-                    next_us = if (next_us) |cur| @min(cur, rem) else rem;
+                    next_us = minDeadline(next_us, TIME_WAIT_US - (now_us -| c.state_enter_us));
                 }
-            } else if (now_us > self.tcp.last_activity_us + 30_000_000) {
-                // 30 s idle connection timeout -> clean close so one wedged peer cannot hold the M4a slot.
-                self.tcpClose(now_us);
-                next_us = RTO_US;
-            } else {
-                const rem = (self.tcp.last_activity_us + 30_000_000) - now_us;
-                next_us = if (next_us) |cur| @min(cur, rem) else rem;
+                continue;
+            }
+
+            if (c.state == .fin_wait_2) {
+                if (now_us -| c.state_enter_us >= FIN_WAIT_2_US) {
+                    c.reset();
+                } else {
+                    next_us = minDeadline(next_us, FIN_WAIT_2_US - (now_us -| c.state_enter_us));
+                }
+                continue;
+            }
+
+            // Retransmit timer (RFC 6298 exponential backoff)
+            if (c.retrans_active and c.hasUnacked()) {
+                if (now_us >= c.retrans_at_us) {
+                    if (c.retrans_tries >= MAX_RETRIES) {
+                        self.tcpAbort(slot);
+                        continue;
+                    }
+                    c.retrans_tries += 1;
+                    c.rto_us = @min(c.rto_us * 2, RTO_MAX_US);
+                    c.retrans_at_us = now_us + c.rto_us;
+                    c.rtt_timing = false; // Karn's algorithm
+                    self.retransmitEarliest(c);
+                    next_us = minDeadline(next_us, c.rto_us);
+                } else {
+                    next_us = minDeadline(next_us, c.retrans_at_us - now_us);
+                }
+            }
+
+            // Zero-window persist probing
+            if (c.zwp_active and c.peer_wnd == 0 and c.tx_len > 0 and c.tx_sent == 0) {
+                if (now_us >= c.zwp_at_us) {
+                    if (c.zwp_tries >= ZWP_MAX_TRIES) {
+                        self.tcpAbort(slot);
+                        continue;
+                    }
+                    c.zwp_tries += 1;
+                    c.zwp_probe_sent = true;
+                    const mac = self.resolveMac(c.peer_ip, c.peer_mac) orelse c.peer_mac;
+                    const wnd = c.advertisedWnd();
+                    c.last_adv_wnd = wnd;
+                    _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, TCP_ACK, wnd, c.tx_buf[0..1], false);
+                    self.tcp_zwp_sent += 1;
+                    c.zwp_interval_us = @min(c.zwp_interval_us * 2, ZWP_MAX_US);
+                    c.zwp_at_us = now_us + c.zwp_interval_us;
+                    next_us = minDeadline(next_us, c.zwp_interval_us);
+                } else {
+                    next_us = minDeadline(next_us, c.zwp_at_us - now_us);
+                }
+            }
+
+            // Keep-alive / idle connection timeout (30 s)
+            if (!c.retrans_active and !c.zwp_active) {
+                if (now_us -| c.last_activity_us >= IDLE_TIMEOUT_US) {
+                    self.tcpClose(slot, now_us);
+                    next_us = minDeadline(next_us, c.rto_us);
+                } else {
+                    next_us = minDeadline(next_us, IDLE_TIMEOUT_US - (now_us -| c.last_activity_us));
+                }
             }
         }
 

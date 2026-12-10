@@ -559,16 +559,46 @@ pub const State = struct {
         }
         return best_id;
     }
-    /// Sample next token from `self.logits` using integer-scaled temperature/top_p and top_k.
-    /// `temp_x1000 == 0` is exact greedy argmax (ties broken to lowest ID).
-    pub fn sample(self: *const State, temp_x1000: u32, top_p_x1000: u32, top_k_in: u32, rng_state: *u64) u32 {
+    fn isRecent(tid: u32, recent: ?[*]const u32, recent_len: usize) bool {
+        const ptr = recent orelse return false;
+        for (0..recent_len) |i| {
+            if (ptr[i] == tid) return true;
+        }
+        return false;
+    }
+
+    fn penalizedLogit(v: f32, tid: u32, pen: f32, inv_pen: f32, recent: ?[*]const u32, recent_len: usize) f32 {
+        if (recent_len == 0 or !isRecent(tid, recent, recent_len)) return v;
+        return if (v > 0.0) v * inv_pen else v * pen;
+    }
+
+    /// Sample next token from `self.logits` using integer-scaled temperature, top_p, top_k, min_p,
+    /// and repetition_penalty. `temp_x1000 == 0` with `rep_penalty_x1000 == 1000` is exact greedy argmax.
+    pub fn sampleEx(
+        self: *const State,
+        temp_x1000: u32,
+        top_p_x1000: u32,
+        top_k_in: u32,
+        min_p_x1000: u32,
+        rep_penalty_x1000: u32,
+        recent: ?[*]const u32,
+        recent_len: usize,
+        rng_state: *u64,
+    ) u32 {
         const vocab = self.spec.vocab;
-        if (temp_x1000 == 0 or vocab <= 1) {
+        if (vocab <= 1) return 0;
+
+        const use_rep = rep_penalty_x1000 != 1000 and rep_penalty_x1000 > 0 and recent != null and recent_len > 0;
+        const pen: f32 = if (use_rep) @as(f32, @floatFromInt(rep_penalty_x1000)) / 1000.0 else 1.0;
+        const inv_pen: f32 = if (use_rep) 1000.0 / @as(f32, @floatFromInt(rep_penalty_x1000)) else 1.0;
+
+        if (temp_x1000 == 0) {
             var best_id: u32 = 0;
-            var best_val: f32 = self.logits[0];
+            var best_val: f32 = if (use_rep) penalizedLogit(self.logits[0], 0, pen, inv_pen, recent, recent_len) else self.logits[0];
             for (1..vocab) |i| {
-                if (self.logits[i] > best_val) {
-                    best_val = self.logits[i];
+                const v = if (use_rep) penalizedLogit(self.logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else self.logits[i];
+                if (v > best_val) {
+                    best_val = v;
                     best_id = @intCast(i);
                 }
             }
@@ -585,7 +615,7 @@ pub const State = struct {
         var min_val: f32 = -std.math.inf(f32);
 
         for (0..vocab) |i| {
-            const v = self.logits[i];
+            const v = if (use_rep) penalizedLogit(self.logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else self.logits[i];
             if (count < k) {
                 top_ids[count] = @intCast(i);
                 top_vals[count] = v;
@@ -638,11 +668,26 @@ pub const State = struct {
         }
         if (sum <= 0.0 or !std.math.isFinite(sum)) return top_ids[0];
 
+        // Optional min-p filter (keep candidates with p >= min_p * p_max, always keeping top-1).
+        var eff_count = count;
+        if (min_p_x1000 > 0 and min_p_x1000 < 1000) {
+            const thresh = probs[0] * (@as(f32, @floatFromInt(min_p_x1000)) / 1000.0);
+            eff_count = 1;
+            var new_sum = probs[0];
+            for (1..count) |i| {
+                if (probs[i] >= thresh) {
+                    eff_count = i + 1;
+                    new_sum += probs[i];
+                } else break;
+            }
+            sum = new_sum;
+        }
+
         // Optional nucleus (top_p) truncation.
         const top_p: f32 = if (top_p_x1000 == 0 or top_p_x1000 >= 1000) 1.0 else @as(f32, @floatFromInt(top_p_x1000)) / 1000.0;
-        var cut = count;
+        var cut = eff_count;
         var cdf: f32 = 0.0;
-        for (0..count) |i| {
+        for (0..eff_count) |i| {
             probs[i] /= sum;
             cdf += probs[i];
             if (cdf >= top_p) {
@@ -664,6 +709,83 @@ pub const State = struct {
             if (r <= 0.0) return top_ids[i];
         }
         return top_ids[cut - 1];
+    }
+
+    pub fn sample(self: *const State, temp_x1000: u32, top_p_x1000: u32, top_k_in: u32, rng_state: *u64) u32 {
+        return self.sampleEx(temp_x1000, top_p_x1000, top_k_in, 0, 1000, null, 0, rng_state);
+    }
+
+    /// Compute exact top-K token IDs and log-probabilities scaled by 10000 (`-0.1234` -> `-1234`).
+    pub fn topLogprobs(self: *const State, k_in: u32, out_ids: [*]u32, out_lp_x10000: [*]i32) u32 {
+        const MAX_LP = 16;
+        const vocab = self.spec.vocab;
+        if (k_in == 0 or vocab == 0) return 0;
+        const k: usize = @min(@min(@as(usize, k_in), MAX_LP), vocab);
+
+        var top_ids: [MAX_LP]u32 = [_]u32{0} ** MAX_LP;
+        var top_vals: [MAX_LP]f32 = [_]f32{-std.math.inf(f32)} ** MAX_LP;
+        var count: usize = 0;
+        var min_idx: usize = 0;
+        var min_val: f32 = -std.math.inf(f32);
+        var max_l: f32 = -std.math.inf(f32);
+
+        for (0..vocab) |i| {
+            const v = self.logits[i];
+            if (v > max_l) max_l = v;
+            if (count < k) {
+                top_ids[count] = @intCast(i);
+                top_vals[count] = v;
+                count += 1;
+                if (count == k) {
+                    min_idx = 0;
+                    min_val = top_vals[0];
+                    for (1..k) |j| {
+                        if (top_vals[j] < min_val) {
+                            min_val = top_vals[j];
+                            min_idx = j;
+                        }
+                    }
+                }
+            } else if (v > min_val) {
+                top_ids[min_idx] = @intCast(i);
+                top_vals[min_idx] = v;
+                min_idx = 0;
+                min_val = top_vals[0];
+                for (1..k) |j| {
+                    if (top_vals[j] < min_val) {
+                        min_val = top_vals[j];
+                        min_idx = j;
+                    }
+                }
+            }
+        }
+
+        // Exact full-vocab log-sum-exp in f64 for golden logprob accuracy (PRD 14.3).
+        var sum_exp: f64 = 0.0;
+        for (0..vocab) |i| {
+            sum_exp += math.expF64(@as(f64, self.logits[i] - max_l));
+        }
+        const lse: f64 = @as(f64, max_l) + math.lnF64(sum_exp);
+
+        for (1..count) |i| {
+            const kv = top_vals[i];
+            const ki = top_ids[i];
+            var j = i;
+            while (j > 0 and (top_vals[j - 1] < kv or (top_vals[j - 1] == kv and top_ids[j - 1] > ki))) : (j -= 1) {
+                top_vals[j] = top_vals[j - 1];
+                top_ids[j] = top_ids[j - 1];
+            }
+            top_vals[j] = kv;
+            top_ids[j] = ki;
+        }
+
+        for (0..count) |i| {
+            out_ids[i] = top_ids[i];
+            const lp = @as(f64, top_vals[i]) - lse;
+            const scaled = std.math.clamp(lp * 10000.0, -2_000_000_000.0, 2_000_000_000.0);
+            out_lp_x10000[i] = @intFromFloat(@round(scaled));
+        }
+        return @intCast(count);
     }
 };
 
@@ -707,6 +829,31 @@ export fn nixless_engine_sample(
 ) callconv(.c) u32 {
     const st: *const State = @ptrCast(@alignCast(state_mem));
     return st.sample(temp_x1000, top_p_x1000, top_k, rng_state);
+}
+
+export fn nixless_engine_sample_ex(
+    state_mem: *const anyopaque,
+    temp_x1000: u32,
+    top_p_x1000: u32,
+    top_k: u32,
+    min_p_x1000: u32,
+    rep_penalty_x1000: u32,
+    recent: ?[*]const u32,
+    recent_len: usize,
+    rng_state: *u64,
+) callconv(.c) u32 {
+    const st: *const State = @ptrCast(@alignCast(state_mem));
+    return st.sampleEx(temp_x1000, top_p_x1000, top_k, min_p_x1000, rep_penalty_x1000, recent, recent_len, rng_state);
+}
+
+export fn nixless_engine_top_logprobs(
+    state_mem: *const anyopaque,
+    k: u32,
+    out_ids: [*]u32,
+    out_lp_x10000: [*]i32,
+) callconv(.c) u32 {
+    const st: *const State = @ptrCast(@alignCast(state_mem));
+    return st.topLogprobs(k, out_ids, out_lp_x10000);
 }
 
 export fn nixless_engine_logits(state_mem: *const anyopaque) callconv(.c) [*]const u32 {
