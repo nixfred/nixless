@@ -44,7 +44,10 @@ extern fn q6k_matvec_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize,
 extern fn q6k_matvec_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, y: [*]f32) void;
 extern fn q8_gemm_rows_avx2(w: [*]const u8, x: [*]const ActBlock, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
 extern fn q8_gemm_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlock, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
+extern fn q4k_gemm_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
 extern fn q4k_gemm_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
+extern fn q6k_gemm_rows_avx2(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
+extern fn q6k_gemm_rows_avx512vnni(w: [*]const u8, x: [*]const ActBlockK, nb: usize, rows: usize, batch: usize, y: [*]f32, y_stride_bytes: usize, x_stride_bytes: usize) void;
 
 fn alignUp(v: usize, a: usize) usize {
     return (v + a - 1) & ~(a - 1);
@@ -372,10 +375,32 @@ pub fn gemmRowsTyped(
             },
             .scalar => {},
         }
-    } else if (kind == @intFromEnum(abi.QuantKind.q4_k) and simd == .avx512_vnni) {
+    } else if (kind == @intFromEnum(abi.QuantKind.q4_k)) {
         const x_stride_bytes = x_q8k_stride * @sizeOf(ActBlockK);
-        q4k_gemm_rows_avx512vnni(w, x_q8k, cols / BLOCK_K, rows, batch, y, y_stride_bytes, x_stride_bytes);
-        return;
+        switch (simd) {
+            .avx512_vnni => {
+                q4k_gemm_rows_avx512vnni(w, x_q8k, cols / BLOCK_K, rows, batch, y, y_stride_bytes, x_stride_bytes);
+                return;
+            },
+            .avx2 => {
+                q4k_gemm_rows_avx2(w, x_q8k, cols / BLOCK_K, rows, batch, y, y_stride_bytes, x_stride_bytes);
+                return;
+            },
+            .scalar => {},
+        }
+    } else if (kind == @intFromEnum(abi.QuantKind.q6_k)) {
+        const x_stride_bytes = x_q8k_stride * @sizeOf(ActBlockK);
+        switch (simd) {
+            .avx512_vnni => {
+                q6k_gemm_rows_avx512vnni(w, x_q8k, cols / BLOCK_K, rows, batch, y, y_stride_bytes, x_stride_bytes);
+                return;
+            },
+            .avx2 => {
+                q6k_gemm_rows_avx2(w, x_q8k, cols / BLOCK_K, rows, batch, y, y_stride_bytes, x_stride_bytes);
+                return;
+            },
+            .scalar => {},
+        }
     }
 
     // L1d-tiled fallback (F16, Q6_K, AVX2 Q4_K, scalar): 4 weight rows (~2-8 KiB) stay L1d-hot across all `batch` tokens.
@@ -480,9 +505,211 @@ fn dequantRowQ8(w: [*]const u8, row: usize, cols: usize, out: []f32) void {
     }
 }
 
+inline fn addInPlace(dst: [*]f32, src: [*]align(1) const f32, n: usize) void {
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const dv: @Vector(8, f32) = dst[i..][0..8].*;
+        var stmp: [8]f32 = undefined;
+        @memcpy(&stmp, src[i .. i + 8]);
+        const sv: @Vector(8, f32) = stmp;
+        dst[i..][0..8].* = dv + sv;
+    }
+    while (i < n) : (i += 1) dst[i] += src[i];
+}
+
+inline fn applyRope(vec: []f32, cos_v: []const f32, sin_v: []const f32, neox: bool) void {
+    const half_hd = vec.len / 2;
+    if (neox) {
+        var i: usize = 0;
+        while (i + 8 <= half_hd) : (i += 8) {
+            const x0: @Vector(8, f32) = vec[i..][0..8].*;
+            const x1: @Vector(8, f32) = vec[i + half_hd ..][0..8].*;
+            const c: @Vector(8, f32) = cos_v[i..][0..8].*;
+            const s: @Vector(8, f32) = sin_v[i..][0..8].*;
+            vec[i..][0..8].* = x0 * c - x1 * s;
+            vec[i + half_hd ..][0..8].* = x0 * s + x1 * c;
+        }
+        while (i < half_hd) : (i += 1) {
+            const x0 = vec[i];
+            const x1 = vec[i + half_hd];
+            const c = cos_v[i];
+            const s = sin_v[i];
+            vec[i] = x0 * c - x1 * s;
+            vec[i + half_hd] = x0 * s + x1 * c;
+        }
+    } else {
+        for (0..half_hd) |i| {
+            const x0 = vec[2 * i];
+            const x1 = vec[2 * i + 1];
+            const c = cos_v[i];
+            const s = sin_v[i];
+            vec[2 * i] = x0 * c - x1 * s;
+            vec[2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+inline fn storeF16Vec(dst: [*]u16, src: []const f32) void {
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const vf: @Vector(8, f32) = src[i..][0..8].*;
+        const vh: @Vector(8, f16) = @floatCast(vf);
+        dst[i..][0..8].* = @bitCast(vh);
+    }
+    while (i < src.len) : (i += 1) dst[i] = math.f32ToF16Bits(src[i]);
+}
+
+inline fn kvRowBytes(head_dim: usize, kv_quant: abi.KvQuant) usize {
+    return switch (kv_quant) {
+        .f16 => head_dim * @sizeOf(u16),
+        .q8_0 => (head_dim / BLOCK) * BLOCK_BYTES,
+    };
+}
+
+fn storeKvRow(dst: [*]u8, src: []const f32, kv_quant: abi.KvQuant) void {
+    switch (kv_quant) {
+        .f16 => storeF16Vec(@ptrCast(@alignCast(dst)), src),
+        .q8_0 => {
+            const nb = src.len / BLOCK;
+            const sign_mask: @Vector(8, u32) = @splat(0x7FFF_FFFF);
+            const v_lo: @Vector(8, i32) = @splat(-127);
+            const v_hi: @Vector(8, i32) = @splat(127);
+            for (0..nb) |b| {
+                const s = src[b * BLOCK ..][0..BLOCK];
+                const blk = dst + b * BLOCK_BYTES;
+                const v0: @Vector(8, f32) = s[0..8].*;
+                const v1: @Vector(8, f32) = s[8..16].*;
+                const v2: @Vector(8, f32) = s[16..24].*;
+                const v3: @Vector(8, f32) = s[24..32].*;
+                const a0: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), @bitCast(v0)) & sign_mask);
+                const a1: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), @bitCast(v1)) & sign_mask);
+                const a2: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), @bitCast(v2)) & sign_mask);
+                const a3: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), @bitCast(v3)) & sign_mask);
+                const amax: f32 = @reduce(.Max, @max(@max(a0, a1), @max(a2, a3)));
+                if (amax == 0.0 or !std.math.isFinite(amax)) {
+                    @memset(blk[0..BLOCK_BYTES], 0);
+                    continue;
+                }
+                const d = amax / 127.0;
+                const d_bits = math.f32ToF16Bits(d);
+                std.mem.writeInt(u16, blk[0..2], d_bits, .little);
+                const d_eff = math.f16ToF32(d_bits);
+                const inv_d: f32 = if (d_eff != 0.0) 1.0 / d_eff else 0.0;
+                const vi: @Vector(8, f32) = @splat(inv_d);
+                const q0 = std.math.clamp(asm ("vcvtps2dq %[in], %[out]"
+                    : [out] "=x" (-> @Vector(8, i32)),
+                    : [in] "x" (v0 * vi),
+                ), v_lo, v_hi);
+                const q1 = std.math.clamp(asm ("vcvtps2dq %[in], %[out]"
+                    : [out] "=x" (-> @Vector(8, i32)),
+                    : [in] "x" (v1 * vi),
+                ), v_lo, v_hi);
+                const q2 = std.math.clamp(asm ("vcvtps2dq %[in], %[out]"
+                    : [out] "=x" (-> @Vector(8, i32)),
+                    : [in] "x" (v2 * vi),
+                ), v_lo, v_hi);
+                const q3 = std.math.clamp(asm ("vcvtps2dq %[in], %[out]"
+                    : [out] "=x" (-> @Vector(8, i32)),
+                    : [in] "x" (v3 * vi),
+                ), v_lo, v_hi);
+                inline for (0..8) |j| {
+                    blk[2 + j] = @bitCast(@as(i8, @intCast(q0[j])));
+                    blk[10 + j] = @bitCast(@as(i8, @intCast(q1[j])));
+                    blk[18 + j] = @bitCast(@as(i8, @intCast(q2[j])));
+                    blk[26 + j] = @bitCast(@as(i8, @intCast(q3[j])));
+                }
+            }
+        },
+    }
+}
+
+inline fn dotKvRow(q: []const f32, k_row: [*]const u8, kv_quant: abi.KvQuant) f32 {
+    switch (kv_quant) {
+        .f16 => {
+            const kt: [*]const u16 = @ptrCast(@alignCast(k_row));
+            var vdot: @Vector(8, f32) = @splat(0.0);
+            var i: usize = 0;
+            while (i + 8 <= q.len) : (i += 8) {
+                const qv: @Vector(8, f32) = q[i..][0..8].*;
+                const kv16: @Vector(8, f16) = @bitCast(kt[i..][0..8].*);
+                const kv: @Vector(8, f32) = @floatCast(kv16);
+                vdot += qv * kv;
+            }
+            var dot: f32 = ((vdot[0] + vdot[1]) + (vdot[2] + vdot[3])) + ((vdot[4] + vdot[5]) + (vdot[6] + vdot[7]));
+            while (i < q.len) : (i += 1) dot += q[i] * math.f16ToF32(kt[i]);
+            return dot;
+        },
+        .q8_0 => {
+            const nb = q.len / BLOCK;
+            var acc: f32 = 0.0;
+            for (0..nb) |b| {
+                const blk = k_row + b * BLOCK_BYTES;
+                const d = math.f16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+                var vdot: @Vector(8, f32) = @splat(0.0);
+                inline for (0..4) |g| {
+                    const qv: @Vector(8, f32) = q[b * BLOCK + g * 8 ..][0..8].*;
+                    var qb: [8]i8 = undefined;
+                    inline for (0..8) |j| qb[j] = @bitCast(blk[2 + g * 8 + j]);
+                    const qi: @Vector(8, i32) = @as(@Vector(8, i8), qb);
+                    const qf: @Vector(8, f32) = @floatFromInt(qi);
+                    vdot += qv * qf;
+                }
+                const s: f32 = ((vdot[0] + vdot[1]) + (vdot[2] + vdot[3])) + ((vdot[4] + vdot[5]) + (vdot[6] + vdot[7]));
+                acc += s * d;
+            }
+            return acc;
+        },
+    }
+}
+
+inline fn axpyKvRow(out: []f32, a: f32, v_row: [*]const u8, kv_quant: abi.KvQuant) void {
+    switch (kv_quant) {
+        .f16 => {
+            const vt: [*]const u16 = @ptrCast(@alignCast(v_row));
+            const av: @Vector(8, f32) = @splat(a);
+            var i: usize = 0;
+            while (i + 8 <= out.len) : (i += 8) {
+                const ov: @Vector(8, f32) = out[i..][0..8].*;
+                const vv16: @Vector(8, f16) = @bitCast(vt[i..][0..8].*);
+                const vv: @Vector(8, f32) = @floatCast(vv16);
+                out[i..][0..8].* = ov + av * vv;
+            }
+            while (i < out.len) : (i += 1) out[i] += a * math.f16ToF32(vt[i]);
+        },
+        .q8_0 => {
+            const nb = out.len / BLOCK;
+            for (0..nb) |b| {
+                const blk = v_row + b * BLOCK_BYTES;
+                const ad: @Vector(8, f32) = @splat(a * math.f16ToF32(std.mem.readInt(u16, blk[0..2], .little)));
+                inline for (0..4) |g| {
+                    const off = b * BLOCK + g * 8;
+                    const ov: @Vector(8, f32) = out[off..][0..8].*;
+                    var vb: [8]i8 = undefined;
+                    inline for (0..8) |j| vb[j] = @bitCast(blk[2 + g * 8 + j]);
+                    const vi: @Vector(8, i32) = @as(@Vector(8, i8), vb);
+                    const vf: @Vector(8, f32) = @floatFromInt(vi);
+                    out[off..][0..8].* = ov + ad * vf;
+                }
+            }
+        },
+    }
+}
+
+inline fn sumSqF64(x: []const f32) f64 {
+    var vss: @Vector(4, f64) = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= x.len) : (i += 4) {
+        const xv: @Vector(4, f32) = x[i..][0..4].*;
+        const sq: @Vector(4, f64) = @floatCast(xv * xv);
+        vss += sq;
+    }
+    var ss: f64 = (vss[0] + vss[1]) + (vss[2] + vss[3]);
+    while (i < x.len) : (i += 1) ss += @as(f64, x[i] * x[i]);
+    return ss;
+}
+
 fn rmsnorm(out: []f32, x: []const f32, weight: [*]align(1) const f32, eps: f32) void {
-    var ss: f64 = 0.0;
-    for (x) |v| ss += @as(f64, v * v);
+    const ss = sumSqF64(x);
     const mean: f32 = @floatCast(ss / @as(f64, @floatFromInt(x.len)));
     const scale = 1.0 / math.sqrtf(mean + eps);
     const vscale: @Vector(8, f32) = @splat(scale);
@@ -498,8 +725,7 @@ fn rmsnorm(out: []f32, x: []const f32, weight: [*]align(1) const f32, eps: f32) 
 }
 
 fn rmsnormInPlace(x: []f32, weight: [*]align(1) const f32, eps: f32) void {
-    var ss: f64 = 0.0;
-    for (x) |v| ss += @as(f64, v * v);
+    const ss = sumSqF64(x);
     const mean: f32 = @floatCast(ss / @as(f64, @floatFromInt(x.len)));
     const scale = 1.0 / math.sqrtf(mean + eps);
     const vscale: @Vector(8, f32) = @splat(scale);
@@ -553,11 +779,24 @@ pub const State = struct {
     bcos: [*]f32,
     bsin: [*]f32,
 
-    // KV cache: [n_layer][n_kv][max_ctx][head_dim] stored as f16 bits (u16)
-    k_cache: [*]u16,
-    v_cache: [*]u16,
-    kv_layer_elems: usize,
-    kv_head_elems: usize,
+    // KV cache: [kv_slots][n_layer][n_kv][max_ctx][kv_row_bytes] (F16 or Q8_0)
+    kv_quant: abi.KvQuant,
+    kv_slots: usize,
+    kv_row_bytes: usize,
+    kv_head_bytes: usize,
+    kv_layer_bytes: usize,
+    kv_slot_bytes: usize,
+    k_cache: [*]u8,
+    v_cache: [*]u8,
+    batch_logits: [*]f32, // [kv_slots * vocab]; `logits` aliases slot 0
+    slot_logit_idx: [abi.MAX_KV_SLOTS]u8,
+
+    pub fn slotLogits(self: *const State, slot: usize) []f32 {
+        const v: usize = self.spec.vocab;
+        const idx: usize = if (slot < abi.MAX_KV_SLOTS) self.slot_logit_idx[slot] else 0;
+        const safe_idx = if (idx < self.kv_slots) idx else 0;
+        return self.batch_logits[safe_idx * v ..][0..v];
+    }
 
     fn bumpChecked(off: usize, align_bytes: usize, count: usize, elem_size: usize) ?usize {
         const aligned = std.math.add(usize, off, align_bytes - 1) catch return null;
@@ -588,8 +827,11 @@ pub const State = struct {
         off = bumpChecked(off, 64, bcap * kw, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bv
         off = bumpChecked(off, 64, bcap * ff, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bhb
         off = bumpChecked(off, 64, bcap * ff, @sizeOf(f32)) orelse return std.math.maxInt(usize); // bhb2
+        const slots: usize = if (spec.kv_slots == 0) 1 else spec.kv_slots;
+        if (slots > abi.MAX_KV_SLOTS) return std.math.maxInt(usize);
+        const batch_logits_elems = std.math.mul(usize, slots, spec.vocab) catch return std.math.maxInt(usize);
         off = bumpChecked(off, 64, att_elems, @sizeOf(f32)) orelse return std.math.maxInt(usize); // att
-        off = bumpChecked(off, 64, spec.vocab, @sizeOf(f32)) orelse return std.math.maxInt(usize); // logits
+        off = bumpChecked(off, 64, batch_logits_elems, @sizeOf(f32)) orelse return std.math.maxInt(usize); // batch_logits
         off = bumpChecked(off, 64, bcap * max_act_blocks, @sizeOf(ActBlock)) orelse return std.math.maxInt(usize); // bact
         off = bumpChecked(off, 64, bcap * max_act_k_blocks, @sizeOf(ActBlockK)) orelse return std.math.maxInt(usize); // bact_k
         off = bumpChecked(off, 64, hd / 2, @sizeOf(f64)) orelse return std.math.maxInt(usize); // inv_freq
@@ -600,10 +842,17 @@ pub const State = struct {
     }
 
     pub fn kvBytes(spec: *const abi.Spec) usize {
-        const a = std.math.mul(usize, spec.n_layer, spec.n_kv) catch return std.math.maxInt(usize);
-        const b = std.math.mul(usize, a, spec.max_ctx) catch return std.math.maxInt(usize);
-        const elems = std.math.mul(usize, b, spec.head_dim) catch return std.math.maxInt(usize);
-        const raw = std.math.mul(usize, elems, @sizeOf(u16) * 2) catch return std.math.maxInt(usize);
+        if (spec.kv_quant > @intFromEnum(abi.KvQuant.q8_0)) return std.math.maxInt(usize);
+        const kvq: abi.KvQuant = @enumFromInt(spec.kv_quant);
+        if (kvq == .q8_0 and spec.head_dim % BLOCK != 0) return std.math.maxInt(usize);
+        const slots: usize = if (spec.kv_slots == 0) 1 else spec.kv_slots;
+        if (slots > abi.MAX_KV_SLOTS) return std.math.maxInt(usize);
+        const row_b = kvRowBytes(spec.head_dim, kvq);
+        const head_b = std.math.mul(usize, spec.max_ctx, row_b) catch return std.math.maxInt(usize);
+        const layer_b = std.math.mul(usize, spec.n_kv, head_b) catch return std.math.maxInt(usize);
+        const slot_b = std.math.mul(usize, spec.n_layer, layer_b) catch return std.math.maxInt(usize);
+        const all_k = std.math.mul(usize, slots, slot_b) catch return std.math.maxInt(usize);
+        const raw = std.math.mul(usize, all_k, 2) catch return std.math.maxInt(usize);
         const total = std.math.add(usize, raw, 4095) catch return std.math.maxInt(usize);
         return total & ~@as(usize, 4095);
     }
@@ -629,6 +878,11 @@ pub const State = struct {
         const aw_check = std.math.mul(usize, spec.n_head, spec.head_dim) catch return false;
         if (aw_check % BLOCK != 0) return false;
         if (spec.simd_kind > @intFromEnum(abi.SimdKind.avx512_vnni)) return false;
+        if (spec.kv_quant > @intFromEnum(abi.KvQuant.q8_0)) return false;
+        const kvq: abi.KvQuant = @enumFromInt(spec.kv_quant);
+        if (kvq == .q8_0 and spec.head_dim % BLOCK != 0) return false;
+        const slots: usize = if (spec.kv_slots == 0) 1 else spec.kv_slots;
+        if (slots > abi.MAX_KV_SLOTS) return false;
 
         // K-quant (Q4_K / Q6_K) weight matrices require 256-element super-block alignment on their inner dim.
         if ((isKQuant(spec.t_tok_embd) or isKQuant(spec.t_out)) and spec.n_embd % BLOCK_K != 0) return false;
@@ -669,7 +923,8 @@ pub const State = struct {
         const bhb = carve(f32, scratch, &cur, bcap * ff) orelse return false;
         const bhb2 = carve(f32, scratch, &cur, bcap * ff) orelse return false;
         const att = carve(f32, scratch, &cur, @as(usize, spec.n_head) * spec.max_ctx) orelse return false;
-        const logits = carve(f32, scratch, &cur, spec.vocab) orelse return false;
+        const batch_logits = carve(f32, scratch, &cur, slots * @as(usize, spec.vocab)) orelse return false;
+        const logits = batch_logits[0..spec.vocab];
         const bact = carve(ActBlock, scratch, &cur, bcap * max_act_blocks) orelse return false;
         const bact_k = carve(ActBlockK, scratch, &cur, bcap * max_act_k_blocks) orelse return false;
         const inv_freq = carve(f64, scratch, &cur, hd / 2) orelse return false;
@@ -688,10 +943,11 @@ pub const State = struct {
             inv_freq[i] = f;
         }
 
-        const kv_head_elems = @as(usize, spec.max_ctx) * hd;
-        const kv_layer_elems = @as(usize, spec.n_kv) * kv_head_elems;
-        const total_kv_elems = @as(usize, spec.n_layer) * kv_layer_elems;
-        const kv_u16: [*]u16 = @ptrCast(@alignCast(kv.ptr));
+        const kv_row_b = kvRowBytes(hd, kvq);
+        const kv_head_b = @as(usize, spec.max_ctx) * kv_row_b;
+        const kv_layer_b = @as(usize, spec.n_kv) * kv_head_b;
+        const kv_slot_b = @as(usize, spec.n_layer) * kv_layer_b;
+        const total_k_bytes = slots * kv_slot_b;
 
         self.* = .{
             .spec = spec.*,
@@ -727,10 +983,16 @@ pub const State = struct {
             .bact_k = bact_k.ptr,
             .bcos = bcos.ptr,
             .bsin = bsin.ptr,
-            .k_cache = kv_u16,
-            .v_cache = kv_u16 + total_kv_elems,
-            .kv_layer_elems = kv_layer_elems,
-            .kv_head_elems = kv_head_elems,
+            .kv_quant = kvq,
+            .kv_slots = slots,
+            .kv_row_bytes = kv_row_b,
+            .kv_head_bytes = kv_head_b,
+            .kv_layer_bytes = kv_layer_b,
+            .kv_slot_bytes = kv_slot_b,
+            .k_cache = kv.ptr,
+            .v_cache = kv.ptr + total_k_bytes,
+            .batch_logits = batch_logits.ptr,
+            .slot_logit_idx = .{ 0, 1, 2, 3 },
         };
         return true;
     }
@@ -906,6 +1168,7 @@ pub const State = struct {
 
     const AttnJob = struct {
         self: *State,
+        slot: usize,
         layer_idx: usize,
         pos: usize,
         scale: f32,
@@ -920,30 +1183,20 @@ pub const State = struct {
         const hd: usize = s.spec.head_dim;
         const kv_mul: usize = n_head / s.spec.n_kv;
         const seq_len = j.pos + 1;
-        const k_layer = s.k_cache + j.layer_idx * s.kv_layer_elems;
-        const v_layer = s.v_cache + j.layer_idx * s.kv_layer_elems;
+        const k_layer = s.k_cache + j.slot * s.kv_slot_bytes + j.layer_idx * s.kv_layer_bytes;
+        const v_layer = s.v_cache + j.slot * s.kv_slot_bytes + j.layer_idx * s.kv_layer_bytes;
 
         for (h_start..h_end) |h| {
             const q_h = s.q[h * hd ..][0..hd];
             const kv_h = h / kv_mul;
-            const k_head = k_layer + kv_h * s.kv_head_elems;
-            const v_head = v_layer + kv_h * s.kv_head_elems;
+            const k_head = k_layer + kv_h * s.kv_head_bytes;
+            const v_head = v_layer + kv_h * s.kv_head_bytes;
             const att_h = s.att[h * s.spec.max_ctx ..][0..seq_len];
 
             var max_score: f32 = -std.math.inf(f32);
             for (0..seq_len) |t| {
-                const kt = k_head + t * hd;
-                var dot: f32 = 0.0;
-                var i: usize = 0;
-                while (i + 8 <= hd) : (i += 8) {
-                    const qv: @Vector(8, f32) = q_h[i..][0..8].*;
-                    const kv16: @Vector(8, f16) = @bitCast(kt[i..][0..8].*);
-                    const kv: @Vector(8, f32) = @floatCast(kv16);
-                    const prod: [8]f32 = qv * kv;
-                    inline for (0..8) |lane| dot += prod[lane];
-                }
-                while (i < hd) : (i += 1) dot += q_h[i] * math.f16ToF32(kt[i]);
-                const sc = dot * j.scale;
+                const kt = k_head + t * s.kv_row_bytes;
+                const sc = dotKvRow(q_h, kt, s.kv_quant) * j.scale;
                 att_h[t] = sc;
                 if (sc > max_score) max_score = sc;
             }
@@ -955,30 +1208,38 @@ pub const State = struct {
                 sum += e;
             }
             const inv_sum = 1.0 / sum;
-            for (0..seq_len) |t| att_h[t] *= inv_sum;
+            const vinv: @Vector(8, f32) = @splat(inv_sum);
+            var ti: usize = 0;
+            while (ti + 8 <= seq_len) : (ti += 8) {
+                const av: @Vector(8, f32) = att_h[ti..][0..8].*;
+                att_h[ti..][0..8].* = av * vinv;
+            }
+            while (ti < seq_len) : (ti += 1) att_h[ti] *= inv_sum;
 
             const out_h = s.xb2[h * hd ..][0..hd];
             @memset(out_h, 0.0);
             for (0..seq_len) |t| {
-                const a = att_h[t];
-                const av: @Vector(8, f32) = @splat(a);
-                const vt = v_head + t * hd;
-                var i: usize = 0;
-                while (i + 8 <= hd) : (i += 8) {
-                    const ov: @Vector(8, f32) = out_h[i..][0..8].*;
-                    const vv16: @Vector(8, f16) = @bitCast(vt[i..][0..8].*);
-                    const vv: @Vector(8, f32) = @floatCast(vv16);
-                    out_h[i..][0..8].* = ov + av * vv;
-                }
-                while (i < hd) : (i += 1) out_h[i] += a * math.f16ToF32(vt[i]);
+                axpyKvRow(out_h, att_h[t], v_head + t * s.kv_row_bytes, s.kv_quant);
             }
         }
     }
 
-    /// Run one token through all layers. When `compute_logits` is false (intermediate prefill tokens),
-    /// skips the final RMSNorm + LM head projection (~26% of weights) for a lossless prefill speedup.
-    pub fn forwardEx(self: *State, token: u32, pos: u32, compute_logits: bool) u32 {
-        if (pos >= self.spec.max_ctx or token >= self.spec.vocab) return 0;
+    fn argmaxSlice(logits: []const f32) u32 {
+        var best_id: u32 = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (logits, 0..) |v, i| {
+            if (v > best_val) {
+                best_val = v;
+                best_id = @intCast(i);
+            }
+        }
+        return best_id;
+    }
+
+    /// Run one token through all layers into KV `slot`. When `compute_logits` is false
+    /// (intermediate prefill tokens), skips final RMSNorm + LM head (~26% of weights).
+    pub fn forwardSlotEx(self: *State, slot: u32, token: u32, pos: u32, compute_logits: bool) u32 {
+        if (slot >= self.kv_slots or pos >= self.spec.max_ctx or token >= self.spec.vocab) return 0;
         const d: usize = self.spec.n_embd;
         const ff: usize = self.spec.n_ff;
         const n_head: usize = self.spec.n_head;
@@ -1004,82 +1265,40 @@ pub const State = struct {
         // 2. Transformer blocks (qwen3, qwen2, llama)
         const kw = n_kv * hd;
         const neox = self.spec.rope_neox != 0;
+        const k_slot_base = self.k_cache + @as(usize, slot) * self.kv_slot_bytes;
+        const v_slot_base = self.v_cache + @as(usize, slot) * self.kv_slot_bytes;
         for (0..self.spec.n_layer) |l| {
             const layer = &self.spec.layers[l];
 
             // Pre-attention RMSNorm + fused QKV projection + optional QKV bias (qwen2)
             rmsnorm(self.xb, self.x, layer.attn_norm, self.eps);
             self.dispatchQkv(layer);
-            if (layer.bq) |bq| {
-                for (0..aw) |i| self.q[i] += bq[i];
-            }
-            if (layer.bk) |bk| {
-                for (0..kw) |i| self.k[i] += bk[i];
-            }
-            if (layer.bv) |bv| {
-                for (0..kw) |i| self.v[i] += bv[i];
-            }
+            if (layer.bq) |bq| addInPlace(self.q.ptr, bq, aw);
+            if (layer.bk) |bk| addInPlace(self.k.ptr, bk, kw);
+            if (layer.bv) |bv| addInPlace(self.v.ptr, bv, kw);
 
             // Optional per-head Q-norm & K-norm (qwen3), then NeoX (qwen2/qwen3) or interleaved (llama) RoPE
             for (0..n_head) |h| {
                 const qh = self.q[h * hd ..][0..hd];
                 if (layer.q_norm) |qn| rmsnormInPlace(qh, qn, self.eps);
-                if (neox) {
-                    for (0..half_hd) |i| {
-                        const x0 = qh[i];
-                        const x1 = qh[i + half_hd];
-                        const c = cos_buf[i];
-                        const s = sin_buf[i];
-                        qh[i] = x0 * c - x1 * s;
-                        qh[i + half_hd] = x0 * s + x1 * c;
-                    }
-                } else {
-                    for (0..half_hd) |i| {
-                        const x0 = qh[2 * i];
-                        const x1 = qh[2 * i + 1];
-                        const c = cos_buf[i];
-                        const s = sin_buf[i];
-                        qh[2 * i] = x0 * c - x1 * s;
-                        qh[2 * i + 1] = x0 * s + x1 * c;
-                    }
-                }
+                applyRope(qh, cos_buf[0..half_hd], sin_buf[0..half_hd], neox);
             }
-            const k_layer = self.k_cache + l * self.kv_layer_elems;
-            const v_layer = self.v_cache + l * self.kv_layer_elems;
+            const k_layer = k_slot_base + l * self.kv_layer_bytes;
+            const v_layer = v_slot_base + l * self.kv_layer_bytes;
             for (0..n_kv) |h| {
                 const kh = self.k[h * hd ..][0..hd];
                 const vh = self.v[h * hd ..][0..hd];
                 if (layer.k_norm) |kn| rmsnormInPlace(kh, kn, self.eps);
-                if (neox) {
-                    for (0..half_hd) |i| {
-                        const x0 = kh[i];
-                        const x1 = kh[i + half_hd];
-                        const c = cos_buf[i];
-                        const s = sin_buf[i];
-                        kh[i] = x0 * c - x1 * s;
-                        kh[i + half_hd] = x0 * s + x1 * c;
-                    }
-                } else {
-                    for (0..half_hd) |i| {
-                        const x0 = kh[2 * i];
-                        const x1 = kh[2 * i + 1];
-                        const c = cos_buf[i];
-                        const s = sin_buf[i];
-                        kh[2 * i] = x0 * c - x1 * s;
-                        kh[2 * i + 1] = x0 * s + x1 * c;
-                    }
-                }
-                // Store into F16 KV cache at [l][h][pos][0..hd]
-                const kt = k_layer + h * self.kv_head_elems + @as(usize, pos) * hd;
-                const vt = v_layer + h * self.kv_head_elems + @as(usize, pos) * hd;
-                for (0..hd) |i| {
-                    kt[i] = math.f32ToF16Bits(kh[i]);
-                    vt[i] = math.f32ToF16Bits(vh[i]);
-                }
+                applyRope(kh, cos_buf[0..half_hd], sin_buf[0..half_hd], neox);
+                // Store into KV cache at [slot][l][h][pos] (F16C or Q8_0)
+                const kt = k_layer + h * self.kv_head_bytes + @as(usize, pos) * self.kv_row_bytes;
+                const vt = v_layer + h * self.kv_head_bytes + @as(usize, pos) * self.kv_row_bytes;
+                storeKvRow(kt, kh, self.kv_quant);
+                storeKvRow(vt, vh, self.kv_quant);
             }
 
             // Grouped-query attention across heads
-            var ajob: AttnJob = .{ .self = self, .layer_idx = l, .pos = pos, .scale = attn_scale };
+            var ajob: AttnJob = .{ .self = self, .slot = slot, .layer_idx = l, .pos = pos, .scale = attn_scale };
             if (self.spec.parallel != null and pos >= 4) {
                 self.spec.parallel.?(attnWorker, @intFromPtr(&ajob));
             } else {
@@ -1088,35 +1307,32 @@ pub const State = struct {
 
             // Attention output projection + residual
             self.dispatchMatvec(layer.wo, layer.t_wo, self.xb2[0..aw], d, self.xb.ptr);
-            for (0..d) |i| self.x[i] += self.xb[i];
+            addInPlace(self.x.ptr, self.xb.ptr, d);
 
             // Pre-FFN RMSNorm + fused parallel SwiGLU (gate + up + silu*up in L1d) + down + residual
             rmsnorm(self.xb, self.x, layer.ffn_norm, self.eps);
             self.dispatchGateUpSilu(layer);
             self.dispatchMatvec(layer.w_down, layer.t_down, self.hb[0..ff], d, self.xb.ptr);
-            for (0..d) |i| self.x[i] += self.xb[i];
+            addInPlace(self.x.ptr, self.xb.ptr, d);
         }
 
         // 3. Final RMSNorm + LM head projection (skipped on non-final prefill tokens)
         if (!compute_logits) return 0;
         rmsnorm(self.xb, self.x, self.spec.out_norm, self.eps);
-        self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, self.logits.ptr);
+        const dst_logits = self.batch_logits[@as(usize, slot) * self.spec.vocab ..][0..self.spec.vocab];
+        self.slot_logit_idx[slot] = @intCast(slot);
+        self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, dst_logits.ptr);
 
         // 4. Greedy argmax (strictly greater => lowest ID wins ties, PRD 10.4; NaN-safe)
-        var best_id: u32 = 0;
-        var best_val: f32 = -std.math.inf(f32);
-        for (0..self.spec.vocab) |i| {
-            const v = self.logits[i];
-            if (v > best_val) {
-                best_val = v;
-                best_id = @intCast(i);
-            }
-        }
-        return best_id;
+        return argmaxSlice(dst_logits);
+    }
+
+    pub fn forwardEx(self: *State, token: u32, pos: u32, compute_logits: bool) u32 {
+        return self.forwardSlotEx(0, token, pos, compute_logits);
     }
 
     pub fn forward(self: *State, token: u32, pos: u32) u32 {
-        return self.forwardEx(token, pos, true);
+        return self.forwardSlotEx(0, token, pos, true);
     }
 
     // --- Batched prefill GEMM workers (v1.1) ---
@@ -1358,8 +1574,11 @@ pub const State = struct {
         self: *State,
         layer: *const abi.LayerPtrs,
         layer_idx: usize,
+        slot: usize,
         start_pos: usize,
         batch: usize,
+        slot_list: ?[*]const u32 = null,
+        pos_list: ?[*]const u32 = null,
     };
 
     fn ropeKvBatchWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
@@ -1375,8 +1594,6 @@ pub const State = struct {
         const aw = n_head * hd;
         const kw = n_kv * hd;
         const neox = s.spec.rope_neox != 0;
-        const k_layer = s.k_cache + j.layer_idx * s.kv_layer_elems;
-        const v_layer = s.v_cache + j.layer_idx * s.kv_layer_elems;
 
         for (t_start..t_end) |t| {
             const qt = s.bq[t * aw ..][0..aw];
@@ -1385,62 +1602,29 @@ pub const State = struct {
             const cos_t = s.bcos[t * half_hd ..][0..half_hd];
             const sin_t = s.bsin[t * half_hd ..][0..half_hd];
 
-            if (layer.bq) |bq_w| {
-                for (0..aw) |i| qt[i] += bq_w[i];
-            }
-            if (layer.bk) |bk_w| {
-                for (0..kw) |i| kt_buf[i] += bk_w[i];
-            }
-            if (layer.bv) |bv_w| {
-                for (0..kw) |i| vt_buf[i] += bv_w[i];
-            }
+            if (layer.bq) |bq_w| addInPlace(qt.ptr, bq_w, aw);
+            if (layer.bk) |bk_w| addInPlace(kt_buf.ptr, bk_w, kw);
+            if (layer.bv) |bv_w| addInPlace(vt_buf.ptr, bv_w, kw);
 
             for (0..n_head) |h| {
                 const qh = qt[h * hd ..][0..hd];
                 if (layer.q_norm) |qn| rmsnormInPlace(qh, qn, s.eps);
-                if (neox) {
-                    for (0..half_hd) |i| {
-                        const x0 = qh[i];
-                        const x1 = qh[i + half_hd];
-                        qh[i] = x0 * cos_t[i] - x1 * sin_t[i];
-                        qh[i + half_hd] = x0 * sin_t[i] + x1 * cos_t[i];
-                    }
-                } else {
-                    for (0..half_hd) |i| {
-                        const x0 = qh[2 * i];
-                        const x1 = qh[2 * i + 1];
-                        qh[2 * i] = x0 * cos_t[i] - x1 * sin_t[i];
-                        qh[2 * i + 1] = x0 * sin_t[i] + x1 * cos_t[i];
-                    }
-                }
+                applyRope(qh, cos_t, sin_t, neox);
             }
 
-            const pos = j.start_pos + t;
+            const slot_i: usize = if (j.slot_list) |sl| sl[t] else j.slot;
+            const pos: usize = if (j.pos_list) |pl| pl[t] else (j.start_pos + t);
+            const k_layer = s.k_cache + slot_i * s.kv_slot_bytes + j.layer_idx * s.kv_layer_bytes;
+            const v_layer = s.v_cache + slot_i * s.kv_slot_bytes + j.layer_idx * s.kv_layer_bytes;
             for (0..n_kv) |h| {
                 const kh = kt_buf[h * hd ..][0..hd];
                 const vh = vt_buf[h * hd ..][0..hd];
                 if (layer.k_norm) |kn| rmsnormInPlace(kh, kn, s.eps);
-                if (neox) {
-                    for (0..half_hd) |i| {
-                        const x0 = kh[i];
-                        const x1 = kh[i + half_hd];
-                        kh[i] = x0 * cos_t[i] - x1 * sin_t[i];
-                        kh[i + half_hd] = x0 * sin_t[i] + x1 * cos_t[i];
-                    }
-                } else {
-                    for (0..half_hd) |i| {
-                        const x0 = kh[2 * i];
-                        const x1 = kh[2 * i + 1];
-                        kh[2 * i] = x0 * cos_t[i] - x1 * sin_t[i];
-                        kh[2 * i + 1] = x0 * sin_t[i] + x1 * cos_t[i];
-                    }
-                }
-                const kc = k_layer + h * s.kv_head_elems + pos * hd;
-                const vc = v_layer + h * s.kv_head_elems + pos * hd;
-                for (0..hd) |i| {
-                    kc[i] = math.f32ToF16Bits(kh[i]);
-                    vc[i] = math.f32ToF16Bits(vh[i]);
-                }
+                applyRope(kh, cos_t, sin_t, neox);
+                const kc = k_layer + h * s.kv_head_bytes + pos * s.kv_row_bytes;
+                const vc = v_layer + h * s.kv_head_bytes + pos * s.kv_row_bytes;
+                storeKvRow(kc, kh, s.kv_quant);
+                storeKvRow(vc, vh, s.kv_quant);
             }
         }
     }
@@ -1448,9 +1632,12 @@ pub const State = struct {
     const AttnBatchJob = struct {
         self: *State,
         layer_idx: usize,
+        slot: usize,
         start_pos: usize,
         batch: usize,
         scale: f32,
+        slot_list: ?[*]const u32 = null,
+        pos_list: ?[*]const u32 = null,
     };
 
     fn attnBatchWorker(idx: usize, count: usize, ctx: usize) callconv(.c) void {
@@ -1462,34 +1649,22 @@ pub const State = struct {
         const hd: usize = s.spec.head_dim;
         const aw = n_head * hd;
         const kv_mul: usize = n_head / s.spec.n_kv;
-        const k_layer = s.k_cache + j.layer_idx * s.kv_layer_elems;
-        const v_layer = s.v_cache + j.layer_idx * s.kv_layer_elems;
 
         for (h_start..h_end) |h| {
             const kv_h = h / kv_mul;
-            const k_head = k_layer + kv_h * s.kv_head_elems;
-            const v_head = v_layer + kv_h * s.kv_head_elems;
             const att_base = s.att[h * s.spec.max_ctx ..];
 
             for (0..j.batch) |bt| {
-                const seq_len = j.start_pos + bt + 1;
+                const slot_i: usize = if (j.slot_list) |sl| sl[bt] else j.slot;
+                const seq_len: usize = (if (j.pos_list) |pl| @as(usize, pl[bt]) else (j.start_pos + bt)) + 1;
+                const k_head = s.k_cache + slot_i * s.kv_slot_bytes + j.layer_idx * s.kv_layer_bytes + kv_h * s.kv_head_bytes;
+                const v_head = s.v_cache + slot_i * s.kv_slot_bytes + j.layer_idx * s.kv_layer_bytes + kv_h * s.kv_head_bytes;
                 const q_h = s.bq[bt * aw + h * hd ..][0..hd];
                 const att_h = att_base[0..seq_len];
 
                 var max_score: f32 = -std.math.inf(f32);
                 for (0..seq_len) |t| {
-                    const kt = k_head + t * hd;
-                    var dot: f32 = 0.0;
-                    var i: usize = 0;
-                    while (i + 8 <= hd) : (i += 8) {
-                        const qv: @Vector(8, f32) = q_h[i..][0..8].*;
-                        const kv16: @Vector(8, f16) = @bitCast(kt[i..][0..8].*);
-                        const kv: @Vector(8, f32) = @floatCast(kv16);
-                        const prod: [8]f32 = qv * kv;
-                        inline for (0..8) |lane| dot += prod[lane];
-                    }
-                    while (i < hd) : (i += 1) dot += q_h[i] * math.f16ToF32(kt[i]);
-                    const sc = dot * j.scale;
+                    const sc = dotKvRow(q_h, k_head + t * s.kv_row_bytes, s.kv_quant) * j.scale;
                     att_h[t] = sc;
                     if (sc > max_score) max_score = sc;
                 }
@@ -1501,45 +1676,157 @@ pub const State = struct {
                     sum += e;
                 }
                 const inv_sum = 1.0 / sum;
-                for (0..seq_len) |t| att_h[t] *= inv_sum;
+                const vinv: @Vector(8, f32) = @splat(inv_sum);
+                var ti: usize = 0;
+                while (ti + 8 <= seq_len) : (ti += 8) {
+                    const av: @Vector(8, f32) = att_h[ti..][0..8].*;
+                    att_h[ti..][0..8].* = av * vinv;
+                }
+                while (ti < seq_len) : (ti += 1) att_h[ti] *= inv_sum;
 
                 const out_h = s.bxb2[bt * s.xb2_stride + h * hd ..][0..hd];
                 @memset(out_h, 0.0);
                 for (0..seq_len) |t| {
-                    const a = att_h[t];
-                    const av: @Vector(8, f32) = @splat(a);
-                    const vt = v_head + t * hd;
-                    var i: usize = 0;
-                    while (i + 8 <= hd) : (i += 8) {
-                        const ov: @Vector(8, f32) = out_h[i..][0..8].*;
-                        const vv16: @Vector(8, f16) = @bitCast(vt[i..][0..8].*);
-                        const vv: @Vector(8, f32) = @floatCast(vv16);
-                        out_h[i..][0..8].* = ov + av * vv;
-                    }
-                    while (i < hd) : (i += 1) out_h[i] += a * math.f16ToF32(vt[i]);
+                    axpyKvRow(out_h, att_h[t], v_head + t * s.kv_row_bytes, s.kv_quant);
                 }
             }
         }
     }
 
-    /// Batched causal prompt prefill: streams each layer's weight matrices from DRAM ONCE per
-    /// chunk of up to `PREFILL_MAX_BATCH` (64) tokens instead of once per token.
-    /// Produces 0-ULP bit-identical KV states and logits to sequential `forwardEx` on Q8_0.
-    pub fn prefillBatch(self: *State, tokens: []const u32, start_pos: u32, compute_logits: bool) u32 {
-        if (tokens.len == 0) return 0;
-        const end_pos = std.math.add(usize, start_pos, tokens.len) catch return 0;
-        if (end_pos > self.spec.max_ctx) return 0;
-        if (tokens.len == 1) return self.forwardEx(tokens[0], start_pos, compute_logits);
-
+    fn runBatchLayers(
+        self: *State,
+        batch: usize,
+        slot: usize,
+        start_pos: usize,
+        slot_list: ?[*]const u32,
+        pos_list: ?[*]const u32,
+    ) void {
         const d: usize = self.spec.n_embd;
         const ff: usize = self.spec.n_ff;
         const n_head: usize = self.spec.n_head;
         const n_kv: usize = self.spec.n_kv;
         const hd: usize = self.spec.head_dim;
-        const half_hd = hd / 2;
         const aw = n_head * hd;
         const kw = n_kv * hd;
         const attn_scale: f32 = 1.0 / math.sqrtf(@as(f32, @floatFromInt(hd)));
+
+        for (0..self.spec.n_layer) |l| {
+            const layer = &self.spec.layers[l];
+
+            // Pre-attention RMSNorm + quantize + fused QKV GEMM
+            const qkv_q8 = layer.t_wq == 8 or layer.t_wk == 8 or layer.t_wv == 8;
+            const qkv_k = isKQuant(layer.t_wq) or isKQuant(layer.t_wk) or isKQuant(layer.t_wv);
+            self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, layer.attn_norm, d, batch, qkv_q8, qkv_k);
+
+            var qkv_job: MultiGemmJob = .{
+                .simd = self.simd,
+                .x_f32 = self.bxb,
+                .x_f32_stride = d,
+                .x_q8 = self.bact,
+                .x_q8_stride = self.act_stride,
+                .x_q8k = self.bact_k,
+                .x_q8k_stride = self.act_k_stride,
+                .cols = d,
+                .batch = batch,
+                .n_mats = 3,
+                .kinds = .{ layer.t_wq, layer.t_wk, layer.t_wv },
+                .w = .{ layer.wq, layer.wk, layer.wv },
+                .y = .{ self.bq, self.bk, self.bv },
+                .y_strides = .{ aw, kw, kw },
+                .rows = .{ aw, kw, kw },
+                .total_rows = aw + kw + kw,
+            };
+            if (self.spec.parallel) |par| {
+                par(multiGemmWorker, @intFromPtr(&qkv_job));
+            } else {
+                multiGemmWorker(0, 1, @intFromPtr(&qkv_job));
+            }
+
+            // QKV bias + Q/K norm + RoPE + KV cache store
+            var rk_job: RopeKvBatchJob = .{
+                .self = self,
+                .layer = layer,
+                .layer_idx = l,
+                .slot = slot,
+                .start_pos = start_pos,
+                .batch = batch,
+                .slot_list = slot_list,
+                .pos_list = pos_list,
+            };
+            if (self.spec.parallel) |par| {
+                par(ropeKvBatchWorker, @intFromPtr(&rk_job));
+            } else {
+                ropeKvBatchWorker(0, 1, @intFromPtr(&rk_job));
+            }
+
+            // Causal GQA attention across heads & all tokens in batch
+            var att_job: AttnBatchJob = .{
+                .self = self,
+                .layer_idx = l,
+                .slot = slot,
+                .start_pos = start_pos,
+                .batch = batch,
+                .scale = attn_scale,
+                .slot_list = slot_list,
+                .pos_list = pos_list,
+            };
+            if (self.spec.parallel) |par| {
+                par(attnBatchWorker, @intFromPtr(&att_job));
+            } else {
+                attnBatchWorker(0, 1, @intFromPtr(&att_job));
+            }
+
+            // Attention output projection (`wo`) + residual
+            self.dispatchNormQuantBatch(self.bxb2, self.xb2_stride, self.bxb2, self.xb2_stride, null, aw, batch, layer.t_wo == 8, isKQuant(layer.t_wo));
+            self.dispatchGemm(layer.wo, layer.t_wo, self.bxb2, self.xb2_stride, aw, d, batch, self.bxb, d);
+            addInPlace(self.bx, self.bxb, batch * d);
+
+            // Pre-FFN RMSNorm + fused Gate+Up+SwiGLU GEMM + Down GEMM + residual
+            const ffn_q8 = layer.t_gate == 8 or layer.t_up == 8;
+            const ffn_k = isKQuant(layer.t_gate) or isKQuant(layer.t_up);
+            self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, layer.ffn_norm, d, batch, ffn_q8, ffn_k);
+
+            var gu_job: GateUpSiluBatchJob = .{
+                .simd = self.simd,
+                .t_gate = layer.t_gate,
+                .t_up = layer.t_up,
+                .x_f32 = self.bxb,
+                .x_f32_stride = d,
+                .x_q8 = self.bact,
+                .x_q8_stride = self.act_stride,
+                .x_q8k = self.bact_k,
+                .x_q8k_stride = self.act_k_stride,
+                .cols = d,
+                .w_gate = layer.w_gate,
+                .w_up = layer.w_up,
+                .bhb = self.bhb,
+                .bhb2 = self.bhb2,
+                .ff = ff,
+                .batch = batch,
+            };
+            if (self.spec.parallel) |par| {
+                par(gateUpSiluBatchWorker, @intFromPtr(&gu_job));
+            } else {
+                gateUpSiluBatchWorker(0, 1, @intFromPtr(&gu_job));
+            }
+
+            self.dispatchNormQuantBatch(self.bhb, ff, self.bhb, ff, null, ff, batch, layer.t_down == 8, isKQuant(layer.t_down));
+            self.dispatchGemm(layer.w_down, layer.t_down, self.bhb, ff, ff, d, batch, self.bxb, d);
+            addInPlace(self.bx, self.bxb, batch * d);
+        }
+    }
+
+    /// Batched causal prompt prefill into KV `slot`: streams each layer's weight matrices from DRAM
+    /// ONCE per chunk of up to `PREFILL_MAX_BATCH` (64) tokens instead of once per token.
+    pub fn prefillSlot(self: *State, slot: u32, tokens: []const u32, start_pos: u32, compute_logits: bool) u32 {
+        if (slot >= self.kv_slots or tokens.len == 0) return 0;
+        const end_pos = std.math.add(usize, start_pos, tokens.len) catch return 0;
+        if (end_pos > self.spec.max_ctx) return 0;
+        if (tokens.len == 1) return self.forwardSlotEx(slot, tokens[0], start_pos, compute_logits);
+
+        const d: usize = self.spec.n_embd;
+        const hd: usize = self.spec.head_dim;
+        const half_hd = hd / 2;
 
         var offset: usize = 0;
         while (offset < tokens.len) {
@@ -1547,7 +1834,7 @@ pub const State = struct {
             const is_last_chunk = (offset + batch == tokens.len);
             const cur_pos: usize = @as(usize, start_pos) + offset;
             if (batch == 1) {
-                const res = self.forwardEx(tokens[offset], @intCast(cur_pos), is_last_chunk and compute_logits);
+                const res = self.forwardSlotEx(slot, tokens[offset], @intCast(cur_pos), is_last_chunk and compute_logits);
                 if (is_last_chunk) return res;
                 offset += 1;
                 continue;
@@ -1569,112 +1856,73 @@ pub const State = struct {
             }
 
             // 2. Transformer layers (each weight matrix read ONCE per chunk)
-            for (0..self.spec.n_layer) |l| {
-                const layer = &self.spec.layers[l];
-
-                // Pre-attention RMSNorm + quantize + fused QKV GEMM
-                const qkv_q8 = layer.t_wq == 8 or layer.t_wk == 8 or layer.t_wv == 8;
-                const qkv_k = isKQuant(layer.t_wq) or isKQuant(layer.t_wk) or isKQuant(layer.t_wv);
-                self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, layer.attn_norm, d, batch, qkv_q8, qkv_k);
-
-                var qkv_job: MultiGemmJob = .{
-                    .simd = self.simd,
-                    .x_f32 = self.bxb,
-                    .x_f32_stride = d,
-                    .x_q8 = self.bact,
-                    .x_q8_stride = self.act_stride,
-                    .x_q8k = self.bact_k,
-                    .x_q8k_stride = self.act_k_stride,
-                    .cols = d,
-                    .batch = batch,
-                    .n_mats = 3,
-                    .kinds = .{ layer.t_wq, layer.t_wk, layer.t_wv },
-                    .w = .{ layer.wq, layer.wk, layer.wv },
-                    .y = .{ self.bq, self.bk, self.bv },
-                    .y_strides = .{ aw, kw, kw },
-                    .rows = .{ aw, kw, kw },
-                    .total_rows = aw + kw + kw,
-                };
-                if (self.spec.parallel) |par| {
-                    par(multiGemmWorker, @intFromPtr(&qkv_job));
-                } else {
-                    multiGemmWorker(0, 1, @intFromPtr(&qkv_job));
-                }
-
-                // QKV bias + Q/K norm + RoPE + KV cache store
-                var rk_job: RopeKvBatchJob = .{ .self = self, .layer = layer, .layer_idx = l, .start_pos = cur_pos, .batch = batch };
-                if (self.spec.parallel) |par| {
-                    par(ropeKvBatchWorker, @intFromPtr(&rk_job));
-                } else {
-                    ropeKvBatchWorker(0, 1, @intFromPtr(&rk_job));
-                }
-
-                // Causal GQA attention across heads & all tokens in chunk
-                var att_job: AttnBatchJob = .{ .self = self, .layer_idx = l, .start_pos = cur_pos, .batch = batch, .scale = attn_scale };
-                if (self.spec.parallel) |par| {
-                    par(attnBatchWorker, @intFromPtr(&att_job));
-                } else {
-                    attnBatchWorker(0, 1, @intFromPtr(&att_job));
-                }
-
-                // Attention output projection (`wo`) + residual
-                self.dispatchNormQuantBatch(self.bxb2, self.xb2_stride, self.bxb2, self.xb2_stride, null, aw, batch, layer.t_wo == 8, isKQuant(layer.t_wo));
-                self.dispatchGemm(layer.wo, layer.t_wo, self.bxb2, self.xb2_stride, aw, d, batch, self.bxb, d);
-                for (0..batch * d) |i| self.bx[i] += self.bxb[i];
-
-                // Pre-FFN RMSNorm + fused Gate+Up+SwiGLU GEMM + Down GEMM + residual
-                const ffn_q8 = layer.t_gate == 8 or layer.t_up == 8;
-                const ffn_k = isKQuant(layer.t_gate) or isKQuant(layer.t_up);
-                self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, layer.ffn_norm, d, batch, ffn_q8, ffn_k);
-
-                var gu_job: GateUpSiluBatchJob = .{
-                    .simd = self.simd,
-                    .t_gate = layer.t_gate,
-                    .t_up = layer.t_up,
-                    .x_f32 = self.bxb,
-                    .x_f32_stride = d,
-                    .x_q8 = self.bact,
-                    .x_q8_stride = self.act_stride,
-                    .x_q8k = self.bact_k,
-                    .x_q8k_stride = self.act_k_stride,
-                    .cols = d,
-                    .w_gate = layer.w_gate,
-                    .w_up = layer.w_up,
-                    .bhb = self.bhb,
-                    .bhb2 = self.bhb2,
-                    .ff = ff,
-                    .batch = batch,
-                };
-                if (self.spec.parallel) |par| {
-                    par(gateUpSiluBatchWorker, @intFromPtr(&gu_job));
-                } else {
-                    gateUpSiluBatchWorker(0, 1, @intFromPtr(&gu_job));
-                }
-
-                self.dispatchNormQuantBatch(self.bhb, ff, self.bhb, ff, null, ff, batch, layer.t_down == 8, isKQuant(layer.t_down));
-                self.dispatchGemm(layer.w_down, layer.t_down, self.bhb, ff, ff, d, batch, self.bxb, d);
-                for (0..batch * d) |i| self.bx[i] += self.bxb[i];
-            }
+            self.runBatchLayers(batch, slot, cur_pos, null, null);
 
             if (is_last_chunk and compute_logits) {
                 const last_x = self.bx[(batch - 1) * d ..][0..d];
                 rmsnorm(self.xb, last_x, self.spec.out_norm, self.eps);
-                self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, self.logits.ptr);
-
-                var best_id: u32 = 0;
-                var best_val: f32 = -std.math.inf(f32);
-                for (0..self.spec.vocab) |i| {
-                    const v = self.logits[i];
-                    if (v > best_val) {
-                        best_val = v;
-                        best_id = @intCast(i);
-                    }
-                }
-                return best_id;
+                const dst_logits = self.batch_logits[@as(usize, slot) * self.spec.vocab ..][0..self.spec.vocab];
+                self.slot_logit_idx[slot] = @intCast(slot);
+                self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, dst_logits.ptr);
+                return argmaxSlice(dst_logits);
             }
             offset += batch;
         }
         return 0;
+    }
+
+    pub fn prefillBatch(self: *State, tokens: []const u32, start_pos: u32, compute_logits: bool) u32 {
+        return self.prefillSlot(0, tokens, start_pos, compute_logits);
+    }
+
+    /// Continuous in-flight decode batch: steps `batch` (`1..kv_slots`) independent sequences
+    /// simultaneously through all layers + LM head in ONE DRAM weight stream!
+    /// Populates each sequence's slot logits (readable via `sampleSlotEx` / `topLogprobsSlot`)
+    /// and writes greedy argmax token IDs to `out_argmax[0..batch]`.
+    pub fn decodeBatch(
+        self: *State,
+        tokens: []const u32,
+        slots: []const u32,
+        positions: []const u32,
+        out_argmax: []u32,
+    ) void {
+        const batch = tokens.len;
+        if (batch == 0 or batch > self.kv_slots or slots.len < batch or positions.len < batch or out_argmax.len < batch) return;
+        if (batch == 1) {
+            out_argmax[0] = self.forwardSlotEx(slots[0], tokens[0], positions[0], true);
+            return;
+        }
+        for (0..batch) |b| {
+            if (slots[b] >= self.kv_slots or positions[b] >= self.spec.max_ctx or tokens[b] >= self.spec.vocab) return;
+        }
+
+        const d: usize = self.spec.n_embd;
+        const hd: usize = self.spec.head_dim;
+        const half_hd = hd / 2;
+
+        for (0..batch) |b| {
+            dequantRow(self.spec.tok_embd, self.spec.t_tok_embd, tokens[b], d, self.bx[b * d ..][0..d]);
+            const pos_f: f64 = @floatFromInt(positions[b]);
+            const cos_t = self.bcos[b * half_hd ..][0..half_hd];
+            const sin_t = self.bsin[b * half_hd ..][0..half_hd];
+            for (0..half_hd) |i| {
+                const sc = math.sinCosF64(pos_f * self.inv_freq[i]);
+                cos_t[i] = @floatCast(sc.c);
+                sin_t[i] = @floatCast(sc.s);
+            }
+        }
+
+        // Stream every layer's weights ONCE across all `batch` active sequences
+        self.runBatchLayers(batch, 0, 0, slots.ptr, positions.ptr);
+
+        // Final RMSNorm + batched LM head GEMM (1 DRAM pass across all `batch` sequences!)
+        self.dispatchNormQuantBatch(self.bx, d, self.bxb, d, self.spec.out_norm, d, batch, self.spec.t_out == 8, isKQuant(self.spec.t_out));
+        self.dispatchGemm(self.spec.out, self.spec.t_out, self.bxb, d, d, self.spec.vocab, batch, self.batch_logits, self.spec.vocab);
+
+        for (0..batch) |b| {
+            self.slot_logit_idx[slots[b]] = @intCast(b);
+            out_argmax[b] = argmaxSlice(self.batch_logits[b * self.spec.vocab ..][0..self.spec.vocab]);
+        }
     }
     fn isRecent(tid: u32, recent: ?[*]const u32, recent_len: usize) bool {
         const ptr = recent orelse return false;
@@ -1689,10 +1937,11 @@ pub const State = struct {
         return if (v > 0.0) v * inv_pen else v * pen;
     }
 
-    /// Sample next token from `self.logits` using integer-scaled temperature, top_p, top_k, min_p,
-    /// and repetition_penalty. `temp_x1000 == 0` with `rep_penalty_x1000 == 1000` is exact greedy argmax.
-    pub fn sampleEx(
+    /// Sample next token from KV `slot`'s logits using integer-scaled temperature, top_p, top_k,
+    /// min_p, and repetition_penalty. `temp_x1000 == 0` with `rep_penalty_x1000 == 1000` is greedy.
+    pub fn sampleSlotEx(
         self: *const State,
+        slot: u32,
         temp_x1000: u32,
         top_p_x1000: u32,
         top_k_in: u32,
@@ -1703,7 +1952,8 @@ pub const State = struct {
         rng_state: *u64,
     ) u32 {
         const vocab = self.spec.vocab;
-        if (vocab <= 1) return 0;
+        if (vocab <= 1 or slot >= self.kv_slots) return 0;
+        const src_logits = self.slotLogits(slot);
 
         const use_rep = rep_penalty_x1000 != 1000 and rep_penalty_x1000 > 0 and recent != null and recent_len > 0;
         const pen: f32 = if (use_rep) @as(f32, @floatFromInt(rep_penalty_x1000)) / 1000.0 else 1.0;
@@ -1713,7 +1963,7 @@ pub const State = struct {
             var best_id: u32 = 0;
             var best_val: f32 = -std.math.inf(f32);
             for (0..vocab) |i| {
-                const v = if (use_rep) penalizedLogit(self.logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else self.logits[i];
+                const v = if (use_rep) penalizedLogit(src_logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else src_logits[i];
                 if (v > best_val) {
                     best_val = v;
                     best_id = @intCast(i);
@@ -1732,7 +1982,7 @@ pub const State = struct {
         var min_val: f32 = -std.math.inf(f32);
 
         for (0..vocab) |i| {
-            const v = if (use_rep) penalizedLogit(self.logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else self.logits[i];
+            const v = if (use_rep) penalizedLogit(src_logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else src_logits[i];
             if (std.math.isNan(v)) continue;
             if (count < k) {
                 top_ids[count] = @intCast(i);
@@ -1831,15 +2081,30 @@ pub const State = struct {
         return top_ids[cut - 1];
     }
 
-    pub fn sample(self: *const State, temp_x1000: u32, top_p_x1000: u32, top_k_in: u32, rng_state: *u64) u32 {
-        return self.sampleEx(temp_x1000, top_p_x1000, top_k_in, 0, 1000, null, 0, rng_state);
+    pub fn sampleEx(
+        self: *const State,
+        temp_x1000: u32,
+        top_p_x1000: u32,
+        top_k_in: u32,
+        min_p_x1000: u32,
+        rep_penalty_x1000: u32,
+        recent: ?[*]const u32,
+        recent_len: usize,
+        rng_state: *u64,
+    ) u32 {
+        return self.sampleSlotEx(0, temp_x1000, top_p_x1000, top_k_in, min_p_x1000, rep_penalty_x1000, recent, recent_len, rng_state);
     }
 
-    /// Compute exact top-K token IDs and log-probabilities scaled by 10000 (`-0.1234` -> `-1234`).
-    pub fn topLogprobs(self: *const State, k_in: u32, out_ids: [*]u32, out_lp_x10000: [*]i32) u32 {
+    pub fn sample(self: *const State, temp_x1000: u32, top_p_x1000: u32, top_k_in: u32, rng_state: *u64) u32 {
+        return self.sampleSlotEx(0, temp_x1000, top_p_x1000, top_k_in, 0, 1000, null, 0, rng_state);
+    }
+
+    /// Compute exact top-K token IDs and log-probabilities scaled by 10000 (`-0.1234` -> `-1234`) for KV `slot`.
+    pub fn topLogprobsSlot(self: *const State, slot: u32, k_in: u32, out_ids: [*]u32, out_lp_x10000: [*]i32) u32 {
         const MAX_LP = 16;
         const vocab = self.spec.vocab;
-        if (k_in == 0 or vocab == 0) return 0;
+        if (k_in == 0 or vocab == 0 or slot >= self.kv_slots) return 0;
+        const src_logits = self.slotLogits(slot);
         const k: usize = @min(@min(@as(usize, k_in), MAX_LP), vocab);
 
         var top_ids: [MAX_LP]u32 = [_]u32{0} ** MAX_LP;
@@ -1850,7 +2115,7 @@ pub const State = struct {
         var max_l: f32 = -std.math.inf(f32);
 
         for (0..vocab) |i| {
-            const v = self.logits[i];
+            const v = src_logits[i];
             if (std.math.isNan(v)) continue;
             if (v > max_l) max_l = v;
             if (count < k) {
@@ -1885,7 +2150,7 @@ pub const State = struct {
         if (count == 0 or !std.math.isFinite(max_l)) return 0;
         var sum_exp: f64 = 0.0;
         for (0..vocab) |i| {
-            const v = self.logits[i];
+            const v = src_logits[i];
             if (std.math.isNan(v)) continue;
             sum_exp += math.expF64(@as(f64, v - max_l));
         }
@@ -1911,6 +2176,10 @@ pub const State = struct {
             out_lp_x10000[i] = @intFromFloat(@round(scaled));
         }
         return @intCast(count);
+    }
+
+    pub fn topLogprobs(self: *const State, k_in: u32, out_ids: [*]u32, out_lp_x10000: [*]i32) u32 {
+        return self.topLogprobsSlot(0, k_in, out_ids, out_lp_x10000);
     }
 };
 
@@ -1959,6 +2228,57 @@ export fn nixless_engine_prefill_batch(
 ) callconv(.c) u32 {
     const st: *State = @ptrCast(@alignCast(state_mem));
     return st.prefillBatch(tokens[0..count], start_pos, compute_logits != 0);
+}
+
+export fn nixless_engine_prefill_slot(
+    state_mem: *anyopaque,
+    slot: u32,
+    tokens: [*]const u32,
+    count: usize,
+    start_pos: u32,
+    compute_logits: u32,
+) callconv(.c) u32 {
+    const st: *State = @ptrCast(@alignCast(state_mem));
+    return st.prefillSlot(slot, tokens[0..count], start_pos, compute_logits != 0);
+}
+
+export fn nixless_engine_decode_batch(
+    state_mem: *anyopaque,
+    tokens: [*]const u32,
+    slots: [*]const u32,
+    positions: [*]const u32,
+    out_argmax: [*]u32,
+    count: usize,
+) callconv(.c) void {
+    const st: *State = @ptrCast(@alignCast(state_mem));
+    st.decodeBatch(tokens[0..count], slots[0..count], positions[0..count], out_argmax[0..count]);
+}
+
+export fn nixless_engine_sample_slot_ex(
+    state_mem: *const anyopaque,
+    slot: u32,
+    temp_x1000: u32,
+    top_p_x1000: u32,
+    top_k: u32,
+    min_p_x1000: u32,
+    rep_penalty_x1000: u32,
+    recent: ?[*]const u32,
+    recent_len: usize,
+    rng_state: *u64,
+) callconv(.c) u32 {
+    const st: *const State = @ptrCast(@alignCast(state_mem));
+    return st.sampleSlotEx(slot, temp_x1000, top_p_x1000, top_k, min_p_x1000, rep_penalty_x1000, recent, recent_len, rng_state);
+}
+
+export fn nixless_engine_top_logprobs_slot(
+    state_mem: *const anyopaque,
+    slot: u32,
+    k: u32,
+    out_ids: [*]u32,
+    out_lp_x10000: [*]i32,
+) callconv(.c) u32 {
+    const st: *const State = @ptrCast(@alignCast(state_mem));
+    return st.topLogprobsSlot(slot, k, out_ids, out_lp_x10000);
 }
 
 export fn nixless_engine_sample(

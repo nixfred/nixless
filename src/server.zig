@@ -10,16 +10,33 @@ const lapic = @import("lapic.zig");
 const model = @import("model.zig");
 const net = @import("net.zig");
 const pmm = @import("pmm.zig");
+const pmu = @import("pmu.zig");
 const serial = @import("serial.zig");
 const smp = @import("smp.zig");
 const virtio_net = @import("virtio_net.zig");
 
+const SlotBuffers = struct {
+    prompt_ids: [infer.MAX_KV_CTX]u32,
+    gen_text: [32768]u8,
+    gen_ids: [2048]u32,
+    logprobs: [infer.MAX_LP_STEPS]infer.LogprobStep,
+};
+
+const ActiveSlot = struct {
+    active: bool = false,
+    pending_emit: bool = false,
+    conn_slot: usize = 0,
+    conn_gen: u64 = 0,
+    is_chat: bool = false,
+    keep_alive: bool = true,
+    req_id: u64 = 0,
+    created: u64 = 0,
+    work: infer.SlotWork = .{},
+};
+
 var stack: net.Stack = undefined;
 var rx_frame: [1600]u8 = undefined;
 var prompt_buf: [65536]u8 = undefined;
-var gen_text_buf: [32768]u8 = undefined;
-var gen_ids_buf: [2048]u32 = undefined;
-var logprobs_buf: [infer.MAX_LP_STEPS]infer.LogprobStep = undefined;
 var resp_body_buf: [49152]u8 = undefined;
 var resp_wire_buf: [51200]u8 = undefined;
 // Dedicated buffers for reentrant pumpNetwork() (/health, /metrics, immediate errors)
@@ -28,6 +45,10 @@ var imm_body_buf: [4096]u8 = undefined;
 var imm_wire_buf: [4608]u8 = undefined;
 var sse_data_buf: [1024]u8 = undefined;
 var sse_chunk_buf: [1200]u8 = undefined;
+
+var slot_bufs_all: ?*[infer.MAX_SLOTS]SlotBuffers = null;
+var active_slots: [infer.MAX_SLOTS]ActiveSlot = [_]ActiveSlot{.{}} ** infer.MAX_SLOTS;
+var admit_prompt_ids: [infer.MAX_KV_CTX]u32 = undefined;
 
 var req_seq: u64 = 0;
 pub var request_errors_total: u64 = 0;
@@ -49,18 +70,32 @@ var q_head: usize = 0;
 var q_tail: usize = 0;
 var q_count: usize = 0;
 var slot_queued_gen: [net.MAX_CONNS]u64 = [_]u64{0} ** net.MAX_CONNS;
-var active_infer_slot: ?usize = null;
-var active_infer_gen: u64 = 0;
 
 fn txBridge(_: usize, frame: []const u8) bool {
     return virtio_net.sendTx(frame);
 }
 
+fn activeSlotCount() usize {
+    var n: usize = 0;
+    for (0..infer.active_slots) |i| {
+        if (active_slots[i].active) n += 1;
+    }
+    return n;
+}
+
+fn busyKvMask() u8 {
+    var m: u8 = 0;
+    for (0..infer.active_slots) |i| {
+        if (active_slots[i].active) m |= @as(u8, 1) << @as(u3, @intCast(i));
+    }
+    return m;
+}
+
 fn slotBusy(slot: usize) bool {
     const g = stack.conns[slot].generation;
     if (g != 0 and slot_queued_gen[slot] == g) return true;
-    if (active_infer_slot) |a| {
-        if (a == slot and active_infer_gen == g) return true;
+    for (0..infer.active_slots) |i| {
+        if (active_slots[i].active and active_slots[i].conn_slot == slot and active_slots[i].conn_gen == g) return true;
     }
     return false;
 }
@@ -206,6 +241,10 @@ fn buildHealthBody() []const u8 {
     w.jsonStr(model.source_name);
     w.str(",\"ctx\":");
     w.dec(infer.active_ctx);
+    w.str(",\"slots\":");
+    w.dec(infer.active_slots);
+    w.str(",\"kv_quant\":");
+    w.jsonStr(infer.kvQuantName());
     w.str(",\"model_bytes\":");
     w.dec(infer.model_bytes);
     w.str(",\"boot_path\":");
@@ -252,6 +291,34 @@ fn buildMetricsBody() []const u8 {
     w.dec(infer.last_prefill_us);
     w.str("\nnixless_last_decode_us ");
     w.dec(infer.last_decode_us);
+    w.str("\nnixless_last_ttft_us ");
+    w.dec(infer.last_ttft_us);
+    w.str("\nnixless_last_decode_bw_mb_s ");
+    w.dec(infer.last_decode_bw_mb_s);
+    w.str("\nnixless_last_decode_bw_pct ");
+    w.tenths(infer.last_decode_bw_pct_x10);
+    w.str("\nnixless_batch_slots_max ");
+    w.dec(infer.active_slots);
+    w.str("\nnixless_batch_slots_active ");
+    w.dec(infer.batch_slots_active);
+    w.str("\nnixless_batch_decode_steps_total ");
+    w.dec(infer.batch_decode_steps_total);
+    w.str("\nnixless_batch_decode_tokens_total ");
+    w.dec(infer.batch_decode_tokens_total);
+    w.str("\nnixless_kv_quant ");
+    w.dec(@intFromEnum(infer.active_kv_quant));
+    w.str("\nnixless_kv_cache_bytes ");
+    w.dec(infer.kv_cache_bytes);
+    w.str("\nnixless_barrier_calls_total ");
+    w.dec(smp.barrier_calls_total);
+    w.str("\nnixless_barrier_wait_us_total ");
+    w.dec(smp.barrier_wait_us_total);
+    w.str("\nnixless_pmu_enabled ");
+    w.dec(if (pmu.enabled) @as(u64, 1) else 0);
+    w.str("\nnixless_pmu_cycles_total ");
+    w.dec(pmu.cycles_total);
+    w.str("\nnixless_pmu_instructions_total ");
+    w.dec(pmu.instructions_total);
     w.str("\nnixless_cores ");
     w.dec(smp.activeCores());
     w.str("\nnixless_online_cores ");
@@ -418,34 +485,15 @@ fn pumpNetwork() void {
     _ = stack.onTick(clock.uptimeUs());
 }
 
-const InferCbCtx = struct {
-    slot: usize,
-    gen: u64,
-    is_chat: bool,
-    is_stream: bool,
-    req_id: u64,
-    created: u64,
-};
-
-fn inferPollCallback(ctx_ptr: usize) bool {
-    const ic: *const InferCbCtx = @ptrFromInt(ctx_ptr);
-    pumpNetwork();
-    if (!connMatches(ic.slot, ic.gen)) return false;
-    // For streaming requests, peer FIN means client closed mid-stream -> abort immediately.
-    if (ic.is_stream and stack.conns[ic.slot].peer_fin) return false;
-    return true;
-}
-
-fn sseTokenCallback(ctx_ptr: usize, _: u32, piece: []const u8) bool {
-    const ic: *const InferCbCtx = @ptrFromInt(ctx_ptr);
-    if (!connMatches(ic.slot, ic.gen) or stack.conns[ic.slot].peer_fin) return false;
+fn sendSseToken(s: *const ActiveSlot, piece: []const u8) bool {
+    if (!connMatches(s.conn_slot, s.conn_gen) or stack.conns[s.conn_slot].peer_fin) return false;
 
     var dw = http.BufWriter.init(&sse_data_buf);
-    if (ic.is_chat) {
+    if (s.is_chat) {
         dw.str("data: {\"id\":\"chatcmpl-");
-        dw.dec(ic.req_id);
+        dw.dec(s.req_id);
         dw.str("\",\"object\":\"chat.completion.chunk\",\"created\":");
-        dw.dec(ic.created);
+        dw.dec(s.created);
         dw.str(",\"model\":");
         dw.jsonStr(infer.modelName());
         dw.str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
@@ -453,9 +501,9 @@ fn sseTokenCallback(ctx_ptr: usize, _: u32, piece: []const u8) bool {
         dw.str("},\"finish_reason\":null}]}\n\n");
     } else {
         dw.str("data: {\"id\":\"cmpl-");
-        dw.dec(ic.req_id);
+        dw.dec(s.req_id);
         dw.str("\",\"object\":\"text_completion\",\"created\":");
-        dw.dec(ic.created);
+        dw.dec(s.created);
         dw.str(",\"model\":");
         dw.jsonStr(infer.modelName());
         dw.str(",\"choices\":[{\"index\":0,\"text\":");
@@ -464,205 +512,312 @@ fn sseTokenCallback(ctx_ptr: usize, _: u32, piece: []const u8) bool {
     }
     if (dw.overflow) return false;
     const chunk = http.formatChunk(&sse_chunk_buf, dw.written());
-    return enqueueReliable(ic.slot, ic.gen, chunk);
+    return enqueueReliable(s.conn_slot, s.conn_gen, chunk);
 }
 
-fn handleQueuedInfer(item: QueueItem) void {
-    if (slot_queued_gen[item.slot] == item.gen) slot_queued_gen[item.slot] = 0;
-    if (!connMatches(item.slot, item.gen)) return;
-
-    const c = &stack.conns[item.slot];
-    if (item.body_off > c.rx_len or item.body_len > c.rx_len - item.body_off or item.req_total_len > c.rx_len) {
-        sendError(item.slot, item.gen, 400, "malformed request", "invalid_request_error", false);
-        stack.tcpConsumeRx(item.slot, c.rx_len);
-        stack.tcpClose(item.slot, clock.uptimeUs());
+fn finishActiveSlot(s: *ActiveSlot, aborted: bool) void {
+    defer {
+        s.active = false;
+        s.pending_emit = false;
+        infer.batch_slots_active = activeSlotCount();
+    }
+    if (aborted) {
+        if (connMatches(s.conn_slot, s.conn_gen)) stack.tcpAbort(s.conn_slot);
         return;
     }
 
-    var params: http.ApiParams = .{};
-    const body = c.rxData()[item.body_off .. item.body_off + item.body_len];
-    const parsed_ok = if (item.is_chat)
-        http.parseChatBodyEx(body, &prompt_buf, &params, infer.chatFormat())
-    else
-        http.parseCompletionsBody(body, &prompt_buf, &params);
-    // Consume the HTTP request bytes right after copying/parsing prompt so rx_buf is clean for keep-alive.
-    stack.tcpConsumeRx(item.slot, item.req_total_len);
-
-    const keep_alive = !item.close;
-    if (!infer.engine_ready or !infer.have_tok) {
-        sendError(item.slot, item.gen, 503, "model or tokenizer not loaded", "service_unavailable", keep_alive);
-        if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
-        return;
-    }
-    if (!parsed_ok) {
-        sendError(item.slot, item.gen, 400, "invalid JSON request body", "invalid_request_error", keep_alive);
-        if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
-        return;
-    }
-
-    active_infer_slot = item.slot;
-    active_infer_gen = item.gen;
-    defer active_infer_slot = null;
-
-    req_seq += 1;
-    const req_id = req_seq;
-    const created = clock.unixNow();
-    const prompt = prompt_buf[0..params.prompt_len];
-    var cb_ctx: InferCbCtx = .{
-        .slot = item.slot,
-        .gen = item.gen,
-        .is_chat = item.is_chat,
-        .is_stream = params.stream,
-        .req_id = req_id,
-        .created = created,
-    };
-
-    if (params.stream) {
-        const hdrs = if (keep_alive) http.SSE_HEADERS_KEEPALIVE else http.SSE_HEADERS_CLOSE;
-        if (!enqueueReliable(item.slot, item.gen, hdrs)) {
-            if (connMatches(item.slot, item.gen)) stack.tcpAbort(item.slot);
-            return;
-        }
-        const res = infer.generate(prompt, &params, &gen_text_buf, &gen_ids_buf, null, sseTokenCallback, inferPollCallback, @intFromPtr(&cb_ctx)) catch |e| {
-            request_errors_total += 1;
-            var ew = http.BufWriter.init(&sse_data_buf);
-            ew.str("data: {\"error\":{\"message\":");
-            ew.jsonStr(if (e == error.PromptTooLong) "prompt exceeds context window" else "generation error");
-            ew.str("}}\n\ndata: [DONE]\n\n");
-            const ok1 = !ew.overflow and enqueueReliable(item.slot, item.gen, http.formatChunk(&sse_chunk_buf, ew.written()));
-            const ok2 = ok1 and enqueueReliable(item.slot, item.gen, "0\r\n\r\n");
-            if (connMatches(item.slot, item.gen)) {
-                if (!ok2) stack.tcpAbort(item.slot) else if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
-            }
-            return;
-        };
-        if (res.aborted) {
-            if (connMatches(item.slot, item.gen)) stack.tcpAbort(item.slot);
-            return;
-        }
-
+    infer.finishSlotStats(&s.work);
+    const w = &s.work;
+    if (w.params.stream) {
         var dw = http.BufWriter.init(&sse_data_buf);
-        if (item.is_chat) {
+        if (s.is_chat) {
             dw.str("data: {\"id\":\"chatcmpl-");
-            dw.dec(req_id);
+            dw.dec(s.req_id);
             dw.str("\",\"object\":\"chat.completion.chunk\",\"created\":");
-            dw.dec(created);
+            dw.dec(s.created);
             dw.str(",\"model\":");
             dw.jsonStr(infer.modelName());
             dw.str(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
-            dw.jsonStr(res.finish_reason);
+            dw.jsonStr(w.finish_reason);
             dw.str("}]}\n\ndata: [DONE]\n\n");
         } else {
             dw.str("data: {\"id\":\"cmpl-");
-            dw.dec(req_id);
+            dw.dec(s.req_id);
             dw.str("\",\"object\":\"text_completion\",\"created\":");
-            dw.dec(created);
+            dw.dec(s.created);
             dw.str(",\"model\":");
             dw.jsonStr(infer.modelName());
             dw.str(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
-            dw.jsonStr(res.finish_reason);
+            dw.jsonStr(w.finish_reason);
             dw.str("}]}\n\ndata: [DONE]\n\n");
         }
         const ok_end = !dw.overflow and
-            enqueueReliable(item.slot, item.gen, http.formatChunk(&sse_chunk_buf, dw.written())) and
-            enqueueReliable(item.slot, item.gen, "0\r\n\r\n");
-        if (connMatches(item.slot, item.gen)) {
-            if (!ok_end) stack.tcpAbort(item.slot) else if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+            enqueueReliable(s.conn_slot, s.conn_gen, http.formatChunk(&sse_chunk_buf, dw.written())) and
+            enqueueReliable(s.conn_slot, s.conn_gen, "0\r\n\r\n");
+        if (connMatches(s.conn_slot, s.conn_gen)) {
+            if (!ok_end) stack.tcpAbort(s.conn_slot) else if (!s.keep_alive) stack.tcpClose(s.conn_slot, clock.uptimeUs());
         }
         return;
     }
 
-    const lp_slice: ?[]infer.LogprobStep = if (params.logprobs_top > 0) &logprobs_buf else null;
-    const res = infer.generate(prompt, &params, &gen_text_buf, &gen_ids_buf, lp_slice, null, inferPollCallback, @intFromPtr(&cb_ctx)) catch |e| switch (e) {
-        error.PromptTooLong => {
-            sendError(item.slot, item.gen, 413, "prompt longer than context window", "invalid_request_error", keep_alive);
-            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
-            return;
-        },
-        error.NotReady => {
-            sendError(item.slot, item.gen, 503, "engine not ready", "service_unavailable", keep_alive);
-            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
-            return;
-        },
-        error.BadPrompt => {
-            sendError(item.slot, item.gen, 400, "empty or invalid prompt", "invalid_request_error", keep_alive);
-            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
-            return;
-        },
-    };
-    if (res.aborted) return;
-
-    const text = gen_text_buf[0..res.text_len];
-    var w = http.BufWriter.init(&resp_body_buf);
-    if (item.is_chat) {
-        w.str("{\"id\":\"chatcmpl-");
-        w.dec(req_id);
-        w.str("\",\"object\":\"chat.completion\",\"created\":");
-        w.dec(created);
-        w.str(",\"model\":");
-        w.jsonStr(infer.modelName());
-        w.str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        w.jsonStr(text);
-        w.str("},\"finish_reason\":");
-        w.jsonStr(res.finish_reason);
-        w.str("}]");
+    const text = w.out_text[0..w.text_len];
+    var bw = http.BufWriter.init(&resp_body_buf);
+    if (s.is_chat) {
+        bw.str("{\"id\":\"chatcmpl-");
+        bw.dec(s.req_id);
+        bw.str("\",\"object\":\"chat.completion\",\"created\":");
+        bw.dec(s.created);
+        bw.str(",\"model\":");
+        bw.jsonStr(infer.modelName());
+        bw.str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        bw.jsonStr(text);
+        bw.str("},\"finish_reason\":");
+        bw.jsonStr(w.finish_reason);
+        bw.str("}]");
     } else {
-        w.str("{\"id\":\"cmpl-");
-        w.dec(req_id);
-        w.str("\",\"object\":\"text_completion\",\"created\":");
-        w.dec(created);
-        w.str(",\"model\":");
-        w.jsonStr(infer.modelName());
-        w.str(",\"choices\":[{\"index\":0,\"text\":");
-        w.jsonStr(text);
-        w.str(",\"finish_reason\":");
-        w.jsonStr(res.finish_reason);
-        w.str("}]");
+        bw.str("{\"id\":\"cmpl-");
+        bw.dec(s.req_id);
+        bw.str("\",\"object\":\"text_completion\",\"created\":");
+        bw.dec(s.created);
+        bw.str(",\"model\":");
+        bw.jsonStr(infer.modelName());
+        bw.str(",\"choices\":[{\"index\":0,\"text\":");
+        bw.jsonStr(text);
+        bw.str(",\"finish_reason\":");
+        bw.jsonStr(w.finish_reason);
+        bw.str("}]");
     }
-    w.str(",\"usage\":{\"prompt_tokens\":");
-    w.dec(res.prompt_tokens);
-    w.str(",\"completion_tokens\":");
-    w.dec(res.completion_tokens);
-    w.str(",\"total_tokens\":");
-    w.dec(res.prompt_tokens + res.completion_tokens);
-    w.str("}");
-    if (params.return_token_ids) {
-        w.str(",\"token_ids\":[");
-        for (gen_ids_buf[0..res.completion_tokens], 0..) |tid, i| {
-            if (i > 0) w.byte(',');
-            w.dec(tid);
+    bw.str(",\"usage\":{\"prompt_tokens\":");
+    bw.dec(w.n_prompt);
+    bw.str(",\"completion_tokens\":");
+    bw.dec(w.gen_n);
+    bw.str(",\"total_tokens\":");
+    bw.dec(w.n_prompt + w.gen_n);
+    bw.str("}");
+    if (w.params.return_token_ids) {
+        bw.str(",\"token_ids\":[");
+        for (w.out_ids[0..w.gen_n], 0..) |tid, i| {
+            if (i > 0) bw.byte(',');
+            bw.dec(tid);
         }
-        w.byte(']');
+        bw.byte(']');
     }
-    if (params.logprobs_top > 0 and res.logprobs_steps > 0) {
-        w.str(",\"logprobs_top\":[");
-        for (logprobs_buf[0..res.logprobs_steps], 0..) |step_lp, si| {
-            if (si > 0) w.byte(',');
-            w.byte('[');
-            for (0..step_lp.count) |ki| {
-                if (ki > 0) w.byte(',');
-                w.str("{\"id\":");
-                w.dec(step_lp.ids[ki]);
-                w.str(",\"logprob\":");
-                w.fixed4(step_lp.lp_x10000[ki]);
-                w.byte('}');
+    if (w.params.logprobs_top > 0 and w.lp_steps > 0) {
+        if (w.out_logprobs) |lps| {
+            bw.str(",\"logprobs_top\":[");
+            for (lps[0..w.lp_steps], 0..) |step_lp, si| {
+                if (si > 0) bw.byte(',');
+                bw.byte('[');
+                for (0..step_lp.count) |ki| {
+                    if (ki > 0) bw.byte(',');
+                    bw.str("{\"id\":");
+                    bw.dec(step_lp.ids[ki]);
+                    bw.str(",\"logprob\":");
+                    bw.fixed4(step_lp.lp_x10000[ki]);
+                    bw.byte('}');
+                }
+                bw.byte(']');
             }
-            w.byte(']');
+            bw.byte(']');
         }
-        w.byte(']');
     }
-    w.str("}\n");
+    bw.str("}\n");
 
-    if (w.overflow) {
-        sendError(item.slot, item.gen, 500, "response exceeds buffer size", "server_error", false);
-        if (connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+    if (bw.overflow) {
+        sendError(s.conn_slot, s.conn_gen, 500, "response exceeds buffer size", "server_error", false);
+        if (connMatches(s.conn_slot, s.conn_gen)) stack.tcpClose(s.conn_slot, clock.uptimeUs());
         return;
     }
-    if (sendSimple(item.slot, item.gen, 200, "application/json", w.written(), keep_alive)) {
-        if (!keep_alive and connMatches(item.slot, item.gen)) {
-            stack.tcpClose(item.slot, clock.uptimeUs());
+    if (sendSimple(s.conn_slot, s.conn_gen, 200, "application/json", bw.written(), s.keep_alive)) {
+        if (!s.keep_alive and connMatches(s.conn_slot, s.conn_gen)) {
+            stack.tcpClose(s.conn_slot, clock.uptimeUs());
         }
     }
+}
+
+/// Admit as many queued requests as fit into free KV batch slots (`0..infer.active_slots-1`).
+fn admitQueuedRequests() bool {
+    var admitted_any = false;
+    while (q_count > 0 and activeSlotCount() < infer.active_slots) {
+        const item = infer_queue[q_head];
+        q_head = (q_head + 1) % net.MAX_CONNS;
+        q_count -= 1;
+        if (slot_queued_gen[item.slot] == item.gen) slot_queued_gen[item.slot] = 0;
+        if (!connMatches(item.slot, item.gen)) continue;
+
+        const c = &stack.conns[item.slot];
+        if (item.body_off > c.rx_len or item.body_len > c.rx_len - item.body_off or item.req_total_len > c.rx_len) {
+            sendError(item.slot, item.gen, 400, "malformed request", "invalid_request_error", false);
+            stack.tcpConsumeRx(item.slot, c.rx_len);
+            if (connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+            continue;
+        }
+
+        var params: http.ApiParams = .{};
+        const body = c.rxData()[item.body_off .. item.body_off + item.body_len];
+        const parsed_ok = if (item.is_chat)
+            http.parseChatBodyEx(body, &prompt_buf, &params, infer.chatFormat())
+        else
+            http.parseCompletionsBody(body, &prompt_buf, &params);
+        stack.tcpConsumeRx(item.slot, item.req_total_len);
+
+        const keep_alive = !item.close;
+        if (!infer.engine_ready or !infer.have_tok) {
+            sendError(item.slot, item.gen, 503, "model or tokenizer not loaded", "service_unavailable", keep_alive);
+            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+            continue;
+        }
+        if (!parsed_ok) {
+            sendError(item.slot, item.gen, 400, "invalid JSON request body", "invalid_request_error", keep_alive);
+            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+            continue;
+        }
+
+        // Temporarily encode into the first free slot buffer, then move/bind to best-prefix KV slot.
+        const prompt = prompt_buf[0..params.prompt_len];
+        const picked = infer.encodeAndPickSlot(prompt, &admit_prompt_ids, busyKvMask()) catch |e| {
+            switch (e) {
+                error.PromptTooLong => sendError(item.slot, item.gen, 413, "prompt longer than context window", "invalid_request_error", keep_alive),
+                error.NotReady => sendError(item.slot, item.gen, 503, "engine not ready", "service_unavailable", keep_alive),
+                error.BadPrompt => sendError(item.slot, item.gen, 400, "empty or invalid prompt", "invalid_request_error", keep_alive),
+            }
+            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+            continue;
+        };
+
+        if (params.stream) {
+            const hdrs = if (keep_alive) http.SSE_HEADERS_KEEPALIVE else http.SSE_HEADERS_CLOSE;
+            if (!enqueueReliable(item.slot, item.gen, hdrs)) {
+                if (connMatches(item.slot, item.gen)) stack.tcpAbort(item.slot);
+                continue;
+            }
+        }
+
+        req_seq += 1;
+        const kvs = picked.kv_slot;
+        const sbuf = &slot_bufs_all.?[kvs];
+        @memcpy(sbuf.prompt_ids[0..picked.n_prompt], admit_prompt_ids[0..picked.n_prompt]);
+
+        const slot_st = &active_slots[kvs];
+        slot_st.* = .{
+            .active = true,
+            .pending_emit = false,
+            .conn_slot = item.slot,
+            .conn_gen = item.gen,
+            .is_chat = item.is_chat,
+            .keep_alive = keep_alive,
+            .req_id = req_seq,
+            .created = clock.unixNow(),
+        };
+        const lp_slice: ?[]infer.LogprobStep = if (!params.stream and params.logprobs_top > 0) &sbuf.logprobs else null;
+        infer.initSlotWork(
+            &slot_st.work,
+            kvs,
+            &params,
+            &sbuf.prompt_ids,
+            picked.n_prompt,
+            picked.common,
+            &sbuf.gen_text,
+            &sbuf.gen_ids,
+            lp_slice,
+        );
+        admitted_any = true;
+    }
+    infer.batch_slots_active = activeSlotCount();
+    return admitted_any;
+}
+
+/// Drive one continuous-batching scheduler tick across all active KV slots (`1..infer.active_slots`).
+fn stepContinuousBatch() void {
+    // 1. Prefill one 64-token chunk per newly admitted slot (pumping network between chunks).
+    for (0..infer.active_slots) |i| {
+        const s = &active_slots[i];
+        if (!s.active or s.work.prefill_done) continue;
+        if (!connMatches(s.conn_slot, s.conn_gen) or (s.work.params.stream and stack.conns[s.conn_slot].peer_fin)) {
+            finishActiveSlot(s, true);
+            continue;
+        }
+        if (infer.stepPrefillChunk(&s.work)) {
+            s.pending_emit = true;
+        }
+        pumpNetwork();
+    }
+
+    // 2. Emit freshly sampled tokens & finalize completed or disconnected slots.
+    var piece_buf: [128]u8 = undefined;
+    for (0..infer.active_slots) |i| {
+        const s = &active_slots[i];
+        if (!s.active or !s.pending_emit) continue;
+        if (!connMatches(s.conn_slot, s.conn_gen) or (s.work.params.stream and stack.conns[s.conn_slot].peer_fin)) {
+            finishActiveSlot(s, true);
+            continue;
+        }
+
+        const w = &s.work;
+        if (w.max_gen == 0 or infer.isStopToken(w.next_tok)) {
+            w.finish_reason = if (w.max_gen == 0) "length" else "stop";
+            finishActiveSlot(s, false);
+            continue;
+        }
+
+        const piece = infer.decodeTokenPiece(w.next_tok, &piece_buf);
+        if (w.text_len + piece.len <= w.out_text.len) {
+            @memcpy(w.out_text[w.text_len .. w.text_len + piece.len], piece);
+            w.text_len += piece.len;
+        }
+        w.out_ids[w.gen_n] = w.next_tok;
+        w.gen_n += 1;
+
+        var hit_stop = false;
+        for (0..w.params.stop_count) |si| {
+            const stop_s = w.params.stopSlice(si);
+            if (stop_s.len > 0 and w.text_len >= stop_s.len and std.mem.endsWith(u8, w.out_text[0..w.text_len], stop_s)) {
+                w.text_len -= stop_s.len;
+                w.finish_reason = "stop";
+                hit_stop = true;
+                break;
+            }
+        }
+
+        if (w.params.stream and !hit_stop and piece.len > 0) {
+            if (!sendSseToken(s, piece)) {
+                finishActiveSlot(s, true);
+                continue;
+            }
+        }
+
+        if (hit_stop or w.gen_n >= w.max_gen or w.pos >= infer.active_ctx) {
+            finishActiveSlot(s, false);
+            continue;
+        }
+        s.pending_emit = false;
+    }
+
+    // 3. Admit any newly arrived requests before running the batched decode step.
+    _ = admitQueuedRequests();
+
+    // 4. Step all decode-ready slots together in ONE weight stream via decodeBatch!
+    var batch_works: [infer.MAX_SLOTS]*infer.SlotWork = undefined;
+    var batch_slots: [infer.MAX_SLOTS]usize = undefined;
+    var n_ready: usize = 0;
+    for (0..infer.active_slots) |i| {
+        const s = &active_slots[i];
+        if (!s.active or !s.work.prefill_done or s.pending_emit) continue;
+        if (!connMatches(s.conn_slot, s.conn_gen) or (s.work.params.stream and stack.conns[s.conn_slot].peer_fin)) {
+            finishActiveSlot(s, true);
+            continue;
+        }
+        batch_works[n_ready] = &s.work;
+        batch_slots[n_ready] = i;
+        n_ready += 1;
+    }
+    if (n_ready > 0) {
+        infer.stepDecodeBatch(batch_works[0..n_ready]);
+        for (0..n_ready) |k| {
+            active_slots[batch_slots[k]].pending_emit = true;
+        }
+    }
+    infer.batch_slots_active = activeSlotCount();
 }
 
 fn announceReady() void {
@@ -699,6 +854,11 @@ pub fn runIfNicPresent(cmdline: []const u8) bool {
     const arena_pa = pmm.allocContigAny(frames) orelse model.fatal("E_OOM", "cannot allocate 2 MiB network buffer arena");
     const arena = @as([*]u8, @ptrFromInt(arena_pa))[0 .. frames * pmm.FRAME];
 
+    const slot_buf_bytes = @sizeOf([infer.MAX_SLOTS]SlotBuffers);
+    const slot_frames = (slot_buf_bytes + pmm.FRAME - 1) / pmm.FRAME;
+    const slot_pa = pmm.allocContigAny(slot_frames) orelse model.fatal("E_OOM", "cannot allocate multi-slot server buffers");
+    slot_bufs_all = @ptrFromInt(slot_pa);
+
     parseBearerToken(cmdline);
     const static_cfg = net.parseCmdlineStatic(cmdline);
     stack = net.Stack.init(virtio_net.mac_addr, txBridge, 0, static_cfg, arena);
@@ -718,11 +878,9 @@ pub fn runIfNicPresent(cmdline: []const u8) bool {
             announced = true;
         }
 
-        if (q_count > 0) {
-            const item = infer_queue[q_head];
-            q_head = (q_head + 1) % net.MAX_CONNS;
-            q_count -= 1;
-            handleQueuedInfer(item);
+        _ = admitQueuedRequests();
+        if (activeSlotCount() > 0) {
+            stepContinuousBatch();
             continue;
         }
 

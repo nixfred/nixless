@@ -48,6 +48,8 @@ var cur_work: ?abi.WorkFn = null;
 var cur_ctx: usize = 0;
 pub var last_wake_us: u64 = 0;
 pub var mem_bw_mb_s: u64 = 0;
+pub var barrier_calls_total: u64 = 0;
+pub var barrier_wait_us_total: u64 = 0;
 
 var results: [acpi.MAX_CPUS]u64 = [_]u64{0} ** acpi.MAX_CPUS;
 const SLICE: u64 = 1 << 20;
@@ -180,23 +182,29 @@ pub fn runParallel(func: abi.WorkFn, ctx: usize) callconv(.c) void {
             }
         }
     }
+    barrier_calls_total += 1;
     func(0, lim, ctx);
 
-    const bsp_ticks = clock.usToTsc(BSP_SPIN_US);
-    if (!allBack() and bsp_ticks > 0) {
-        const t0 = clock.rdtsc();
-        while (!allBack() and (clock.rdtsc() -% t0) < bsp_ticks) cpu.pause();
-    }
-    while (!allBack()) {
-        // Dekker seq_cst fence against APs: publish bsp_asleep BEFORE re-checking done.
-        cpu.disableInterrupts();
-        bsp_asleep.store(1, .seq_cst);
-        if (!allBack()) {
-            asm volatile ("sti; hlt" ::: .{ .memory = true });
-        } else {
-            cpu.enableInterrupts();
+    if (!allBack()) {
+        const wait_t0 = clock.rdtsc();
+        const bsp_ticks = clock.usToTsc(BSP_SPIN_US);
+        if (bsp_ticks > 0) {
+            while (!allBack() and (clock.rdtsc() -% wait_t0) < bsp_ticks) cpu.pause();
         }
-        bsp_asleep.store(0, .release);
+        while (!allBack()) {
+            // Dekker seq_cst fence against APs: publish bsp_asleep BEFORE re-checking done.
+            cpu.disableInterrupts();
+            bsp_asleep.store(1, .seq_cst);
+            if (!allBack()) {
+                asm volatile ("sti; hlt" ::: .{ .memory = true });
+            } else {
+                cpu.enableInterrupts();
+            }
+            bsp_asleep.store(0, .release);
+        }
+        if (clock.tsc_khz > 0) {
+            barrier_wait_us_total += @intCast((@as(u128, clock.rdtsc() -% wait_t0) * 1000) / clock.tsc_khz);
+        }
     }
     if (saved_if) cpu.enableInterrupts() else cpu.disableInterrupts();
 }

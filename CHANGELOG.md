@@ -2,10 +2,32 @@
 
 All notable milestones for Nixless are documented here.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-12
+
+Throughput, continuous batching, quantization, and telemetry release: multi-row `Q4_K`/`Q6_K` GEMM kernels, vectorized decode ops, 4-slot continuous decode batching, opt-in `Q8_0` KV cache, live hardware PMU + `/metrics` telemetry, and full-codebase static audit hardening.
+
+### Added
+- **Multi-Row `Q4_K` & `Q6_K` Batched GEMM Kernels (`src/simd.S`, `src/engine.zig`)**:
+  - Upgraded `q4k_gemm_rows_avx512vnni` from 1x8 to 4-row outer / 2x8 inner with shared precomputed paired `bsums` + `x.d`, ZMM `vpmaddwd` min-terms, zero stack spills, and 4x4 in-lane transpose stores.
+  - Added 4-row outer / 2x8 inner `q6k_gemm_rows_avx512vnni` plus 1x4 `q4k_gemm_rows_avx2` and `q6k_gemm_rows_avx2` (0-ULP bit-identical across AVX2 and AVX-512 VNNI).
+  - `Qwen3-0.6B Q4_K_M` 16t AVX-512 `pp34`: `933.2` -> **`1,189.7 tok/s` mean (`1,275.9` peak, +27.5% mean / +30.4% peak)** while staying strictly zero-copy over mapped GGUF weights.
+  - `Llama-3.2-1B Q4_K_M` 16t `pp34`: AVX-512 `520.0` -> **`640.8 tok/s` mean (`672.0` peak, +23.2%)**; forced AVX2 `296.5` -> **`460.4 tok/s` mean (`474.6` peak, +55.3%)**.
+- **Vectorized Decode Path & Prefetch (`src/engine.zig`, `src/simd.S`)**:
+  - Vectorized `rmsnorm`/`rmsnormInPlace` (`@Vector(4, f64)`), NeoX `applyRope` (`@Vector(8, f32)`), hardware F16C `storeF16Vec` (`vcvtps2ph`), `addInPlace` (QKV bias + residual adds), and `attnWorker`/`attnBatchWorker`, plus wider matvec prefetch lookahead (`+408` Q8_0, `+576` Q4_K, `+840` Q6_K).
+  - `Llama-3.2-1B Q4_K_M` 1t decode jumped **+69.6%** (`7.9` -> `13.4 tok/s`); forced AVX2 16t decode jumped **+22.5%** (`59.2` -> `72.5 tok/s`).
+- **Continuous Multi-Slot Decode Batching (`src/engine_abi.zig`, `src/engine.zig`, `src/infer.zig`, `src/server.zig`)**:
+  - Added multi-slot KV cache (`slots=1..4`, default auto-sized up to 4), longest-prefix slot affinity, `State.decodeBatch` + `nixless_engine_decode_batch` stepping up to 4 independent sequences in a single DRAM weight pass (including batched LM-head GEMM, 0-ULP bit-identical to serial decode), and PMM-backed `SlotBuffers` (shrinking kernel `.bss` by 49 KiB).
+  - Live 4-slot `batch4` decode throughput: **`352.4 tok/s` agg** (`88.1/seq`) on Qwen3-0.6B Q8_0 (`kv=q8`), **`328.2 tok/s` agg** (`82.0/seq`) on Q8_0 (`kv=f16`), **`338.2 tok/s` agg** on Qwen3-0.6B Q4_K_M (8t), and **`310.6 tok/s` agg** on Llama-3.2-1B Q4_K_M (AVX2 16t).
+  - Verified live over TCP/SSE: 4 concurrent streaming HTTP clients finished simultaneously (`154.8 tok/s` live SSE agg) with non-blocking mid-flight `/health` (`nixless_batch_slots_active = 4`) and clean mid-stream hard-disconnect isolation of 1 client while the other 3 completed normally.
+- **Opt-In `Q8_0` KV Cache (`kv=q8`)**:
+  - Stores K/V vectors in 34-byte 32-element `Q8_0` blocks (`53.1%` of F16 KV RAM), doubling default 4-slot context capacity on Qwen3-0.6B in 2 GiB RAM from `2048 x 4` (`896 MiB`) to `4096 x 4` (`952 MiB`), lifting `Qwen3-0.6B Q8_0` `pp34` to **`1,059.3 tok/s` mean (`1,088.2` peak)** while keeping `kv=f16` default for 64/64 exact parity.
+- **Live Hardware PMU & Telemetry (`src/pmu.zig`, `src/smp.zig`, `src/server.zig`, `src/main.zig`)**:
+  - Added CPUID-gated AMD PerfMonV2 (`MSR_AMD64_PERF_CNTR_GLOBAL_CTL` `0xC000_0301` + `0xC001_0200..0203`) and Intel Arch PMU v2+ (`IA32_PERF_GLOBAL_CTRL` `0x38F` + `0x186/0xC1`) cycle/instruction counters strictly gated OFF during `sti; hlt` idle (verified `delta = 0` over 60s idle at `0.050%` host CPU; opt-out via `pmu=0`).
+  - Added `/metrics` gauges for TTFT (`nixless_last_ttft_us`), live decode DRAM-BW (`nixless_last_decode_bw_mb_s`, `nixless_last_decode_bw_pct`), batch scheduler (`nixless_batch_slots_max/active`, `nixless_batch_decode_steps/tokens_total`), `nixless_kv_quant`/`nixless_kv_cache_bytes`, Dekker barrier (`nixless_barrier_calls_total`, `nixless_barrier_wait_us_total`), and PMU (`nixless_pmu_enabled/cycles_total/instructions_total`).
+- **Expanded Verification (`src/engine_test.zig`, `bench/results/2026-12-12-v1.2.md`)**: 39/39 host tests passing (adding Q6_K GEMM 0-ULP parity, 4-slot `decodeBatch` 0-ULP bit-identity across mixed lengths, and real Qwen3-0.6B `Q8_0` KV validation).
 
 ### Fixed
-- **Full-Codebase Static Audit & Hardening Pass (20 files + 4 new regression suites, 37/37 tests)**:
+- **Full-Codebase Static Audit & Hardening Pass (20 files + 4 new regression suites, 37/37 -> 39/39 tests)**:
   - **Kernel Core & SMP (`src/cpu.zig`, `src/clock.zig`, `src/vmm.zig`, `src/acpi.zig`, `src/pmm.zig`, `src/lapic.zig`)**: Re-enable interrupts (`sti`) before returning from `cpu.sleepUntil` when the wake condition is already met; switch `clock.uptimeUs`/`usToTsc` to `u128` intermediates and wrap-safe `delayUs` deltas; harden `vmm.classify` (reserved/MMIO overrides RAM in mixed 2 MiB windows), `vmm.mapMmio` (override present 2 MiB WB entries to uncached + `invlpg`), and `vmm.registerGuard` bounds; add ACPI MADT entry length checks + x2APIC type 9 (`id < 256`) and FADT `X_PM_TMR_BLK` fallback; add overflow-checked `std.math.add` in PMM and VMM memory map scans; wait for LAPIC ICR Delivery Status idle before writing IPI registers.
   - **Custom q35 BIOS (`fw/main.zig`, `fw/pci.zig`, `fw/mb2_build.zig`, `fw/fwcfg.zig`, `fw/q35.zig`)**: Use 16-bit PCI Command writes (`ecamPtr16`) so W1C Status bits are not cleared; mask I/O BAR sizing to 16 bits; walk type-1 e820 entries in `placeModel` pass 2 with overflow-checked range adds; expand e820 carve buffers (`MAX_E820 + 16`); check `src_b.pa + src_off` overflow in `fw_cfg` `COMMAND_WRITE_POINTER`; align SMRAMC `D_LCK` comment with register bit 4.
   - **VirtIO-Net, TCP/IP & HTTP/SSE (`src/virtio_net.zig`, `src/net.zig`, `src/http.zig`, `src/server.zig`)**: Bounds-check full `u32` VirtIO used-ring descriptor IDs before truncating to `u16`; schedule DHCP T1 renewal deadline in `onTick` while `.bound`; clamp zero-window TCP retransmits to 1-byte probes; retry unsent queued FINs and abort stuck `fin_wait_1`/`last_ack` slots; ignore RST in `TIME_WAIT` (RFC 1337) and require fresh SYN sequence for `TIME_WAIT` recycling; keep out-of-order FIN monotonic; combine RFC 8259 UTF-16 JSON surrogate pairs (`\uD800..DBFF` + `\uDC00..DFFF`), reject lone surrogates, unescaped control chars `< 0x20`, and overlong/excess `stop` entries; check `BufWriter.overflow` on JSON and SSE responses, abort keep-alive sockets on partial `enqueueReliable` failures, guard every `handleQueuedInfer` close/abort with `connMatches(slot, gen)`, compact disconnected queued jobs in `pumpNetwork`, and remove length early-out in `authOk`.

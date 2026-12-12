@@ -3,6 +3,12 @@
 //! through memory buffers so soft-float and AVX2 objects never disagree on registers.
 
 pub const MAX_LAYERS = 64;
+pub const MAX_KV_SLOTS = 4;
+
+pub const KvQuant = enum(u8) {
+    f16 = 0,
+    q8_0 = 1,
+};
 
 pub const WorkFn = *const fn (worker_idx: usize, worker_count: usize, ctx: usize) callconv(.c) void;
 pub const ParallelFn = *const fn (func: WorkFn, ctx: usize) callconv(.c) void;
@@ -69,7 +75,10 @@ pub const Spec = extern struct {
     rope_neox: u32 = 1,
     t_tok_embd: u8 = @intFromEnum(QuantKind.q8_0),
     t_out: u8 = @intFromEnum(QuantKind.q8_0),
-    _pad2: [2]u8 = .{ 0, 0 },
+    /// KV cache storage quantization: 0 = F16 (default, 64/64 exact), 1 = Q8_0 (~0.53x RAM).
+    kv_quant: u8 = @intFromEnum(KvQuant.f16),
+    /// Number of independent KV cache slots (1..MAX_KV_SLOTS) for continuous decode batching.
+    kv_slots: u8 = 1,
     tok_embd: [*]const u8,
     out_norm: [*]align(1) const f32,
     out: [*]const u8,

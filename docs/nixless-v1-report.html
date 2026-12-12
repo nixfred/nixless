@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nixless v1.1 Engineering Report</title>
+<title>Nixless v1.2 Engineering Report</title>
 <style>
   :root {
     --bg: #070b10;
@@ -118,90 +118,90 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="eyebrow">NIXLESS v1.1.0 // BARE-METAL LLM APPLIANCE OS + CUSTOM x86-64 Q35 BIOS</div>
-    <h1>M0 through M7 + v1.1 Performance Release</h1>
-    <p class="sub">Written from scratch in Zig 0.16.0 and x86-64 assembly. Zero libc, zero Linux, zero shell, zero userland. 4-row vectorized Q8_0/Q4_K/Q6_K kernels, register-blocked batched prefill GEMM, and custom 11.5 KiB q35 firmware on 16-vCPU Zen 5 KVM.</p>
+    <div class="eyebrow">NIXLESS v1.2.0 // BARE-METAL LLM APPLIANCE OS + CUSTOM x86-64 Q35 BIOS</div>
+    <h1>M0 through M7 + v1.2 Continuous Batching &amp; GEMM Release</h1>
+    <p class="sub">Written from scratch in Zig 0.16.0 and x86-64 assembly. Zero libc, zero Linux, zero shell, zero userland. 4-row/2x8 Q4_K &amp; Q6_K GEMM, 4-slot continuous decode batching, opt-in Q8_0 KV cache, CPUID-gated PerfMonV2 PMU telemetry, and custom 11.5 KiB q35 firmware on 16-vCPU Zen 5 KVM.</p>
     <div class="pill-row">
-      <span class="pill">33/33 host tests (17s)</span>
+      <span class="pill">39/39 host tests</span>
       <span class="pill">5/5 real GGUFs 64/64 exact</span>
-      <span class="pill">990.5 tok/s Q8_0 pp34 (1,006.5 peak)</span>
-      <span class="pill">145.4 tok/s Q4_K_M tg64 (150.9 peak)</span>
-      <span class="pill">0.017% idle CPU</span>
+      <span class="pill">352.4 tok/s 4-slot batch4</span>
+      <span class="pill">1,189.7 tok/s Q4_K pp34 (1,275.9 peak)</span>
+      <span class="pill">0.017%-0.050% idle CPU (0 PMU idle delta)</span>
       <span class="pill">Grok Build audited</span>
     </div>
   </header>
 
   <div class="grid">
     <div class="kpi">
-      <div class="label">16t Q8_0 Prefill (pp34)</div>
-      <div class="val">990.5 tok/s</div>
-      <div class="note">Peak 1,006.5 tok/s (6.4x-7.25x vs v1.0), beating llama.cpp 981.2 tok/s (+0.9%)</div>
+      <div class="label">4-Slot Continuous Batch4 Decode</div>
+      <div class="val">352.4 tok/s</div>
+      <div class="note">Qwen3-0.6B Q8_0 (kv=q8, ctx 4096x4, 2.95x 1-seq); 328.2 tok/s F16; 338.2 Q4_K (8t); 310.6 Llama-1B (AVX2)</div>
     </div>
     <div class="kpi">
-      <div class="label">16t Q4_K_M Decode (Qwen3-0.6B)</div>
-      <div class="val">145.4 tok/s</div>
-      <div class="note">Peak 150.9 tok/s (2.36x vs v1.0, 91.2%-94.7% of llama.cpp); Llama-1B 81.2 tok/s (3.04x)</div>
+      <div class="label">16t Q4_K_M Prefill (Zero-Copy)</div>
+      <div class="val">1,189.7 tok/s</div>
+      <div class="note">Peak 1,275.9 tok/s (+27.5% vs v1.1); Q8_0 pp34 1,059.3 (peak 1,088.2), beating llama.cpp 981.2</div>
     </div>
     <div class="kpi">
-      <div class="label">60s Post-Request Idle CPU</div>
-      <div class="val">0.017%</div>
-      <div class="note">0.017% to 0.050% across SeaBIOS, OVMF, nixless-fw, VirtIO-blk (limit 2.0%)</div>
+      <div class="label">60s Post-Request Idle &amp; PMU Gate</div>
+      <div class="val">0.017%-0.050%</div>
+      <div class="note">SeaBIOS 0.033%, OVMF 0.017%, nixless-fw 0.050%, VirtIO-blk 0.050%; PerfMonV2 60s idle cycle delta = 0</div>
     </div>
     <div class="kpi">
-      <div class="label">Multi-Model Exact Parity</div>
-      <div class="val">5 / 5 (64/64)</div>
-      <div class="note">0-ULP Q8_0/Q4_K GEMM parity; Qwen3, Qwen2.5, Llama-3.2, SmolLM2</div>
+      <div class="label">Verification &amp; Exact Parity</div>
+      <div class="val">39/39 + 5/5</div>
+      <div class="note">0-ULP Q8_0/Q4_K/Q6_K GEMM &amp; 4-slot decodeBatch; 4-client live SSE + hard-abort verified; 8/8 fatal, 8/8 panic</div>
     </div>
   </div>
 
   <section>
-    <h2>01 // Head-to-Head v1.1 Performance (16-vCPU Zen 5 KVM, AVX-512 VNNI)</h2>
+    <h2>01 // Head-to-Head v1.2 Performance (16-vCPU Zen 5 KVM)</h2>
     <div class="bar-row">
-      <span>Nixless v1.1 Q8_0 pp34</span>
+      <span>v1.2 Q4_K pp34 (peak 1275.9)</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 76.6%"></div></div>
+      <span class="ok">1,189.7 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>v1.1 Q4_K pp34 (1x8 GEMM)</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 60.1%"></div></div>
+      <span>933.2 tok/s</span>
+    </div>
+    <div class="bar-row">
+      <span>v1.2 Q8_0 pp34 (kv=q8)</span>
       <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
-      <span class="ok">990.5 tok/s</span>
+      <span class="ok">1,059.3 tok/s</span>
     </div>
     <div class="bar-row">
       <span>llama.cpp Q8_0 pp34</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 99.1%"></div></div>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 92.6%"></div></div>
       <span>981.2 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless v1.0 Q8_0 pp34</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 15.7%"></div></div>
-      <span>155.6 tok/s</span>
+      <span>v1.2 Q8_0 batch4 (kv=q8)</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
+      <span class="ok">352.4 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless v1.1 Q4_K tg64</span>
-      <div class="bar-track"><div class="bar-fill" style="width: 91.2%"></div></div>
-      <span class="ok">145.4 tok/s</span>
+      <span>v1.2 Q8_0 batch4 (kv=f16)</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 93.1%"></div></div>
+      <span class="ok">328.2 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>llama.cpp Q4_K tg64</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 100%"></div></div>
-      <span>159.4 tok/s</span>
+      <span>v1.2 Llama-1B AVX2 batch4</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 88.1%"></div></div>
+      <span class="ok">310.6 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless v1.0 Q4_K tg64</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 38.7%"></div></div>
-      <span>61.7 tok/s</span>
+      <span>v1.2 Llama-1B AVX-512 pp34</span>
+      <div class="bar-track"><div class="bar-fill" style="width: 70.1%"></div></div>
+      <span class="ok">640.8 tok/s</span>
     </div>
     <div class="bar-row">
-      <span>Nixless v1.1 Llama-1B</span>
-      <div class="bar-track"><div class="bar-fill" style="width: 83.9%"></div></div>
-      <span class="ok">81.2 tok/s</span>
+      <span>v1.1 Llama-1B AVX-512 pp34</span>
+      <div class="bar-track"><div class="bar-fill ref" style="width: 56.9%"></div></div>
+      <span>520.0 tok/s</span>
     </div>
-    <div class="bar-row">
-      <span>llama.cpp Llama-1B</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 100%"></div></div>
-      <span>96.8 tok/s</span>
-    </div>
-    <div class="bar-row">
-      <span>Nixless v1.0 Llama-1B</span>
-      <div class="bar-track"><div class="bar-fill ref" style="width: 27.6%"></div></div>
-      <span>26.7 tok/s</span>
-    </div>
-    <p class="sub" style="margin-top: 12px;">DRAM bandwidth ceiling via 1 GiB huge pages: <code>98.8 GB/s</code> on Nixless vs <code>87.0 GB/s</code> on Debian 13 + llama.cpp. Q8_0 16t decode: <code>120.2 to 122.0 tok/s</code> mean (peak <code>139.2 tok/s</code>). Q4_K_M prefill (<code>pp34</code>): <code>933.2 tok/s</code> on Qwen3-0.6B (peak <code>978.8</code>) and <code>520.0 tok/s</code> on Llama-3.2-1B (peak <code>574.1</code>), strictly zero-copy over mapped GGUF weights. Boot-time <code>prefaultArena()</code> eliminated KVM NPT/THP cold-start stalls (<code>run 1</code> Q8_0 prefill jumped 38.5x from <code>24.9</code> to <code>959.3 tok/s</code>).</p>
+    <p class="sub" style="margin-top: 12px;">DRAM bandwidth ceiling via 1 GiB huge pages: <code>99.0 GB/s</code> on Nixless vs <code>87.0 GB/s</code> on Debian 13 + llama.cpp. Live 4-client concurrent TCP/SSE continuous batching completed all 4 streams together in <code>1.65 to 1.67 s</code> (<code>154.8 tok/s</code> live SSE aggregate, mid-flight <code>nixless_batch_slots_active = 4</code>, aggregate PerfMonV2 IPC <code>0.681</code>) with clean mid-stream disconnect isolation (<code>0</code> errors, <code>0</code> TCP retransmits). Forced AVX2 Llama-3.2-1B jumped <code>+55.3%</code> on prefill (<code>296.5</code> to <code>460.4 tok/s</code>) and <code>+22.5%</code> on decode (<code>59.2</code> to <code>72.5 tok/s</code>); 1-thread Llama-1B decode jumped <code>+69.6%</code> (<code>7.9</code> to <code>13.4 tok/s</code>).</p>
   </section>
 
   <section>
@@ -286,41 +286,42 @@
         <tr>
           <td>GRUB SeaBIOS ISO</td>
           <td>Multiboot2 module</td>
-          <td class="num">256 ms</td>
-          <td class="num">90.7 GB/s</td>
-          <td class="num">335 us</td>
-          <td class="num ok">0.050%</td>
+          <td class="num">302 ms</td>
+          <td class="num">93.6 GB/s</td>
+          <td class="num">298 us</td>
+          <td class="num ok">0.033%</td>
           <td class="num ok">PASS</td>
         </tr>
         <tr>
           <td>GRUB OVMF UEFI 4M ISO</td>
           <td>Multiboot2 module</td>
-          <td class="num">282 ms</td>
-          <td class="num">73.7 GB/s</td>
-          <td class="num">461 us</td>
-          <td class="num ok">0.033%</td>
+          <td class="num">3160 ms*</td>
+          <td class="num">58.6 GB/s</td>
+          <td class="num">447 us</td>
+          <td class="num ok">0.017%</td>
           <td class="num ok">PASS</td>
         </tr>
         <tr>
           <td>Custom <code>nixless-fw.bin</code> BIOS</td>
           <td>QEMU <code>fw_cfg</code> DMA</td>
-          <td class="num">292 ms</td>
-          <td class="num">71.9 GB/s</td>
-          <td class="num">906 us</td>
+          <td class="num">297 ms (Q4_K)</td>
+          <td class="num">99.0 GB/s</td>
+          <td class="num">315 us</td>
           <td class="num ok">0.050%</td>
           <td class="num ok">PASS</td>
         </tr>
         <tr>
           <td>GRUB Model-Less ISO</td>
           <td>Read-only VirtIO-blk</td>
-          <td class="num">382 ms</td>
-          <td class="num">87.7 GB/s</td>
-          <td class="num">215 us</td>
-          <td class="num ok">0.017%</td>
+          <td class="num">3488 ms*</td>
+          <td class="num">63.0 GB/s</td>
+          <td class="num">664 us</td>
+          <td class="num ok">0.050%</td>
           <td class="num ok">PASS</td>
         </tr>
       </tbody>
     </table>
+    <p class="sub" style="margin-top: 10px;">* Includes boot-time KVM THP pre-faulting of the 896 MiB 4-slot KV arena (and VirtIO-blk model read) under shared-host load; uncontended Q4_K / SeaBIOS ready time is 297 to 302 ms.</p>
   </section>
 
   <section>
@@ -339,45 +340,50 @@
         <tr><td><code>M6</code></td><td>4-row vectorized SIMD kernels, AVX2 quantizer, 1 GiB huge pages, Dekker zero-IPI spin barrier, fused L1d SwiGLU, prefill LM-head skip, head-to-head KVM benchmark victory</td><td class="num ok">DONE</td></tr>
         <tr><td><code>M7</code></td><td>F16/Q4_K/Q6_K kernels, Qwen2 + Llama 3.x + SmolLM2 archs &amp; tokenizers, per-model chat templates, modern VirtIO 1.2 block loader, automated 4-mode Proxmox boot gate</td><td class="num ok">DONE</td></tr>
         <tr><td><code>v1.1.0</code></td><td>4-row vectorized Q4_K/Q6_K kernels (2.36x-3.04x decode speedup), register-blocked batched prefill GEMM (Q8_0 pp34 990.5 tok/s beating llama.cpp 981.2 tok/s), boot-time arena pre-faulting (38.5x cold TTFT fix), 33/33 host tests</td><td class="num ok">DONE</td></tr>
+        <tr><td><code>v1.2.0</code></td><td>4-row/2x8 Q4_K &amp; Q6_K AVX-512 VNNI + 1x4 AVX2 GEMM (+27.5% Q4_K pp34, +55.3% Llama-1B AVX2 pp34), vectorized decode ops &amp; prefetch, 4-slot continuous HTTP/SSE decode batching (352.4 tok/s batch4 agg, 154.8 tok/s live 4-client SSE), opt-in Q8_0 KV cache (ctx 4096x4 in 2 GiB), CPUID-gated AMD PerfMonV2 / Intel Arch PMU + /metrics telemetry (0 idle delta), full static audit hardening, 39/39 host tests</td><td class="num ok">DONE</td></tr>
       </tbody>
     </table>
   </section>
 
-  <footer>Nixless v1.1.0 // Built from scratch in Zig 0.16.0 &amp; x86-64 assembly // 2026-12-10</footer>
+  <footer>Nixless v1.2.0 // Built from scratch in Zig 0.16.0 &amp; x86-64 assembly // 2026-12-12</footer>
 </div>
 
 <script type="application/json" id="nixless-v1-state">
 {
   "project": "nixless",
-  "version": "1.1.0",
-  "date": "2026-12-10",
-  "milestones_complete": ["M0", "M1", "M2", "M3", "M4a", "M4b", "M5", "M6", "M7", "v1.1"],
-  "host_tests_passed": 33,
-  "host_tests_total": 33,
+  "version": "1.2.0",
+  "date": "2026-12-12",
+  "milestones_complete": ["M0", "M1", "M2", "M3", "M4a", "M4b", "M5", "M6", "M7", "v1.1", "v1.2"],
+  "host_tests_passed": 39,
+  "host_tests_total": 39,
   "fatal_tests_passed": 8,
   "panic_tests_passed": 8,
-  "benchmarks_v1_1_16t_avx512": {
-    "qwen3_0_6b_q8_0_pp34_mean": 990.5,
-    "qwen3_0_6b_q8_0_pp34_peak": 1006.5,
-    "llamacpp_qwen3_0_6b_q8_0_pp34": 981.2,
-    "qwen3_0_6b_q8_0_tg64_mean": 120.2,
-    "qwen3_0_6b_q8_0_tg64_peak_v1_0": 139.2,
-    "qwen3_0_6b_q4_k_m_tg64_mean": 145.4,
-    "qwen3_0_6b_q4_k_m_tg64_peak": 150.9,
-    "llamacpp_qwen3_0_6b_q4_k_m_tg64": 159.4,
-    "qwen3_0_6b_q4_k_m_pp34_mean": 933.2,
-    "llama_3_2_1b_q4_k_m_tg64_mean": 81.2,
-    "llama_3_2_1b_q4_k_m_tg64_peak": 85.2,
-    "llamacpp_llama_3_2_1b_q4_k_m_tg64": 96.8,
-    "llama_3_2_1b_q4_k_m_pp34_mean": 520.0,
-    "nixless_dram_bw_gb_s": 98.8,
+  "benchmarks_v1_2_16t": {
+    "qwen3_0_6b_q8_0_pp34_f16_mean": 995.0,
+    "qwen3_0_6b_q8_0_pp34_f16_peak": 1040.7,
+    "qwen3_0_6b_q8_0_pp34_kvq8_mean": 1059.3,
+    "qwen3_0_6b_q8_0_pp34_kvq8_peak": 1088.2,
+    "qwen3_0_6b_q8_0_batch4_kvq8_agg": 352.4,
+    "qwen3_0_6b_q8_0_batch4_f16_agg": 328.2,
+    "qwen3_0_6b_q4_k_m_pp34_mean": 1189.7,
+    "qwen3_0_6b_q4_k_m_pp34_peak": 1275.9,
+    "qwen3_0_6b_q4_k_m_batch4_8t_agg": 338.2,
+    "llama_3_2_1b_q4_k_m_pp34_avx512_mean": 640.8,
+    "llama_3_2_1b_q4_k_m_pp34_avx512_peak": 672.0,
+    "llama_3_2_1b_q4_k_m_pp34_avx2_mean": 460.4,
+    "llama_3_2_1b_q4_k_m_tg64_avx2_mean": 72.5,
+    "llama_3_2_1b_q4_k_m_batch4_avx2_agg": 310.6,
+    "live_4client_sse_agg_tok_s": 154.8,
+    "live_4client_sse_pmu_ipc": 0.681,
+    "pmu_60s_idle_cycle_delta": 0,
+    "nixless_dram_bw_gb_s": 99.0,
     "llamacpp_dram_bw_gb_s": 87.0
   },
   "proxmox_4mode_gate_idle_cpu_pct": {
-    "seabios": 0.050,
-    "ovmf": 0.033,
+    "seabios": 0.033,
+    "ovmf": 0.017,
     "nixless_fw": 0.050,
-    "virtio_blk": 0.017
+    "virtio_blk": 0.050
   },
   "real_models_64_of_64": [
     "qwen3-0.6b-q8_0",

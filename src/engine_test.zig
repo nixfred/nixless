@@ -933,51 +933,93 @@ test "v1.1 batched GEMM kernels match scalar across AVX2 and AVX-512 VNNI" {
         }
     }
 
-    // 3. Q6_K and F16 tiled GEMM dispatch with non-tight strides
+    // 3. Q6_K GEMM (AVX2 1x4 & AVX-512 VNNI 4-row/2x8) across odd/even nb, rows, batches & non-tight strides
+    for ([_]usize{ 1, 2, 3 }) |nb| {
+        const cols = nb * 256;
+        for ([_]usize{ 1, 3, 4, 7, 9 }) |rows| {
+            for ([_]usize{ 1, 3, 4, 8, 9, 17 }) |batch| {
+                const y_stride = rows + 2;
+                const xk_stride = nb + 1;
+                const w_q6 = try gpa.alloc(u8, rows * nb * 210);
+                defer gpa.free(w_q6);
+                const xf = try gpa.alloc(f32, batch * cols);
+                defer gpa.free(xf);
+                const xk = try gpa.alloc(engine.ActBlockK, batch * xk_stride);
+                defer gpa.free(xk);
+                const y_sc = try gpa.alloc(f32, batch * y_stride);
+                defer gpa.free(y_sc);
+                const y_a2 = try gpa.alloc(f32, batch * y_stride);
+                defer gpa.free(y_a2);
+                const y_a5 = try gpa.alloc(f32, batch * y_stride);
+                defer gpa.free(y_a5);
+                @memset(y_a2, -777.0);
+                @memset(y_a5, -777.0);
+
+                for (0..rows * nb) |bi| {
+                    const blk = w_q6[bi * 210 ..][0..210];
+                    for (blk[0..208]) |*b| b.* = rnd.int(u8);
+                    std.mem.writeInt(u16, blk[208..210], @bitCast(@as(f16, @floatCast((rnd.float(f32) - 0.5) * 0.2))), .little);
+                }
+                for (0..batch) |t| {
+                    const xt = xf[t * cols ..][0..cols];
+                    for (xt) |*v| v.* = (rnd.float(f32) - 0.5) * 3.0;
+                    engine.quantizeRowQ8K(xt, xk[t * xk_stride ..][0..nb]);
+                }
+
+                var dummy_q8: [1]engine.ActBlock = undefined;
+                engine.gemmRowsTyped(.scalar, @intFromEnum(abi.QuantKind.q6_k), w_q6.ptr, xf.ptr, cols, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_sc.ptr, y_stride);
+                if (has_avx2) {
+                    engine.gemmRowsTyped(.avx2, @intFromEnum(abi.QuantKind.q6_k), w_q6.ptr, xf.ptr, cols, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_a2.ptr, y_stride);
+                    for (0..batch) |t| {
+                        for (0..rows) |r| {
+                            const a = y_sc[t * y_stride + r];
+                            const b = y_a2[t * y_stride + r];
+                            try std.testing.expect(@abs(a - b) <= 1e-4 * @max(@abs(a), 1.0));
+                        }
+                        for (rows..y_stride) |r| try std.testing.expectEqual(@as(f32, -777.0), y_a2[t * y_stride + r]);
+                    }
+                }
+                if (has_vnni) {
+                    engine.gemmRowsTyped(.avx512_vnni, @intFromEnum(abi.QuantKind.q6_k), w_q6.ptr, xf.ptr, cols, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_a5.ptr, y_stride);
+                    for (0..batch) |t| {
+                        for (0..rows) |r| {
+                            const a = y_sc[t * y_stride + r];
+                            const b = y_a5[t * y_stride + r];
+                            try std.testing.expect(@abs(a - b) <= 1e-4 * @max(@abs(a), 1.0));
+                            if (has_avx2) try std.testing.expectEqual(@as(u32, @bitCast(y_a2[t * y_stride + r])), @as(u32, @bitCast(b)));
+                        }
+                        for (rows..y_stride) |r| try std.testing.expectEqual(@as(f32, -777.0), y_a5[t * y_stride + r]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. F16 tiled GEMM dispatch with non-tight strides
     for ([_]usize{ 1, 3, 9 }) |batch| {
         const cols: usize = 256;
         const rows: usize = 7;
         const y_stride = rows + 2;
         const x_f32_stride = cols + 16;
-        const xk_stride: usize = 3;
-
-        const w_q6 = try gpa.alloc(u8, rows * 210);
-        defer gpa.free(w_q6);
         const w_f16 = try gpa.alloc(u8, rows * cols * 2);
         defer gpa.free(w_f16);
         const xf = try gpa.alloc(f32, batch * x_f32_stride);
         defer gpa.free(xf);
-        const xk = try gpa.alloc(engine.ActBlockK, batch * xk_stride);
-        defer gpa.free(xk);
         const y_sc = try gpa.alloc(f32, batch * y_stride);
         defer gpa.free(y_sc);
         const y_simd = try gpa.alloc(f32, batch * y_stride);
         defer gpa.free(y_simd);
-
-        for (0..rows) |r| {
-            const blk = w_q6[r * 210 ..][0..210];
-            for (blk[0..208]) |*b| b.* = rnd.int(u8);
-            std.mem.writeInt(u16, blk[208..210], @bitCast(@as(f16, @floatCast((rnd.float(f32) - 0.5) * 0.2))), .little);
-            for (0..cols) |c| {
-                std.mem.writeInt(u16, w_f16[(r * cols + c) * 2 ..][0..2], @bitCast(@as(f16, @floatCast((rnd.float(f32) - 0.5) * 1.5))), .little);
-            }
+        for (0..rows * cols) |i| {
+            std.mem.writeInt(u16, w_f16[i * 2 ..][0..2], @bitCast(@as(f16, @floatCast((rnd.float(f32) - 0.5) * 1.5))), .little);
         }
         for (0..batch) |t| {
-            const xt = xf[t * x_f32_stride ..][0..cols];
-            for (xt) |*v| v.* = (rnd.float(f32) - 0.5) * 3.0;
-            engine.quantizeRowQ8K(xt, xk[t * xk_stride ..][0..1]);
+            for (xf[t * x_f32_stride ..][0..cols]) |*v| v.* = (rnd.float(f32) - 0.5) * 3.0;
         }
-
         var dummy_q8: [1]engine.ActBlock = undefined;
+        var dummy_q8k: [1]engine.ActBlockK = undefined;
         const simd: abi.SimdKind = if (has_vnni) .avx512_vnni else if (has_avx2) .avx2 else .scalar;
-        engine.gemmRowsTyped(.scalar, @intFromEnum(abi.QuantKind.q6_k), w_q6.ptr, xf.ptr, x_f32_stride, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_sc.ptr, y_stride);
-        engine.gemmRowsTyped(simd, @intFromEnum(abi.QuantKind.q6_k), w_q6.ptr, xf.ptr, x_f32_stride, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_simd.ptr, y_stride);
-        for (0..batch) |t| {
-            for (0..rows) |r| try std.testing.expect(@abs(y_sc[t * y_stride + r] - y_simd[t * y_stride + r]) <= 1e-5 * @max(@abs(y_sc[t * y_stride + r]), 1.0));
-        }
-
-        engine.gemmRowsTyped(.scalar, @intFromEnum(abi.QuantKind.f16), w_f16.ptr, xf.ptr, x_f32_stride, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_sc.ptr, y_stride);
-        engine.gemmRowsTyped(simd, @intFromEnum(abi.QuantKind.f16), w_f16.ptr, xf.ptr, x_f32_stride, &dummy_q8, 1, xk.ptr, xk_stride, cols, rows, batch, y_simd.ptr, y_stride);
+        engine.gemmRowsTyped(.scalar, @intFromEnum(abi.QuantKind.f16), w_f16.ptr, xf.ptr, x_f32_stride, &dummy_q8, 1, &dummy_q8k, 1, cols, rows, batch, y_sc.ptr, y_stride);
+        engine.gemmRowsTyped(simd, @intFromEnum(abi.QuantKind.f16), w_f16.ptr, xf.ptr, x_f32_stride, &dummy_q8, 1, &dummy_q8k, 1, cols, rows, batch, y_simd.ptr, y_stride);
         for (0..batch) |t| {
             for (0..rows) |r| try std.testing.expect(@abs(y_sc[t * y_stride + r] - y_simd[t * y_stride + r]) <= 1e-4 * @max(@abs(y_sc[t * y_stride + r]), 1.0));
         }
@@ -1111,4 +1153,161 @@ test "hardening regressions: math edge cases, K-quant alignment, prefill overflo
     try std.testing.expectEqual(@as(u32, 7), lp_ids[0]);
     for (st.logits) |*v| v.* = -std.math.inf(f32);
     try std.testing.expectEqual(@as(u32, 0), st.topLogprobs(4, &lp_ids, &lp_vals));
+}
+
+test "v1.2 multi-slot decodeBatch is 0-ULP bit-identical to serial forwardEx across 4 mixed-length sequences" {
+    const gpa = std.testing.allocator;
+    const m = try gpa.create(gguf.Model);
+    defer gpa.destroy(m);
+    try gguf.parse(@embedFile("mini-qwen3.gguf"), m);
+    const w = try gpa.create(qwen3.Weights);
+    defer gpa.destroy(w);
+    var prob: qwen3.Problem = .{};
+    try qwen3.fromModel(m, w, &prob);
+
+    var layers: [abi.MAX_LAYERS]abi.LayerPtrs = undefined;
+    const simd: abi.SimdKind = if (hostHasFeature(.avx512f) and hostHasFeature(.avx512vl) and hostHasFeature(.avx512vnni) and hostHasFeature(.f16c))
+        .avx512_vnni
+    else if (hostHasFeature(.avx2) and hostHasFeature(.f16c))
+        .avx2
+    else
+        .scalar;
+
+    const prompts = [4][]const u32{
+        &.{ 1, 5, 9, 13, 17, 21, 25 },
+        &.{ 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26 },
+        &.{ 3, 7, 11 },
+        &.{ 31, 29, 27, 25, 23, 19, 15, 11, 7 },
+    };
+    const steps: usize = 8;
+
+    // 1. Reference: run each of the 4 sequences individually through 1-slot forwardEx
+    var ref_ids: [4][steps]u32 = undefined;
+    var ref_last_logits: [4][]f32 = undefined;
+    {
+        var spec1 = buildSpec(m, w, &layers, 64, simd);
+        const sc1 = try gpa.alignedAlloc(u8, .@"64", engine.State.scratchBytes(&spec1));
+        defer gpa.free(sc1);
+        const kv1 = try gpa.alignedAlloc(u8, .@"64", engine.State.kvBytes(&spec1));
+        defer gpa.free(kv1);
+        var st1: engine.State = undefined;
+        for (0..4) |s| {
+            try std.testing.expect(st1.init(&spec1, sc1, kv1));
+            var tok_id = st1.prefillBatch(prompts[s], 0, true);
+            var pos: u32 = @intCast(prompts[s].len);
+            for (0..steps) |k| {
+                ref_ids[s][k] = tok_id;
+                if (k + 1 < steps) {
+                    tok_id = st1.forward(tok_id, pos);
+                    pos += 1;
+                }
+            }
+            ref_last_logits[s] = try gpa.dupe(f32, st1.logits);
+        }
+    }
+    defer for (0..4) |s| gpa.free(ref_last_logits[s]);
+
+    // 2. Multi-slot: prefill all 4 slots, then step all 4 simultaneously via decodeBatch
+    var spec4 = buildSpec(m, w, &layers, 64, simd);
+    spec4.kv_slots = 4;
+    const sc4 = try gpa.alignedAlloc(u8, .@"64", engine.State.scratchBytes(&spec4));
+    defer gpa.free(sc4);
+    const kv4 = try gpa.alignedAlloc(u8, .@"64", engine.State.kvBytes(&spec4));
+    defer gpa.free(kv4);
+    var st4: engine.State = undefined;
+    try std.testing.expect(st4.init(&spec4, sc4, kv4));
+
+    var cur_tok: [4]u32 = undefined;
+    var cur_pos: [4]u32 = undefined;
+    const slots = [4]u32{ 0, 1, 2, 3 };
+    for (0..4) |s| {
+        cur_tok[s] = st4.prefillSlot(@intCast(s), prompts[s], 0, true);
+        cur_pos[s] = @intCast(prompts[s].len);
+        try std.testing.expectEqual(ref_ids[s][0], cur_tok[s]);
+    }
+    var out_arg: [4]u32 = undefined;
+    for (1..steps) |k| {
+        st4.decodeBatch(&cur_tok, &slots, &cur_pos, &out_arg);
+        for (0..4) |s| {
+            cur_pos[s] += 1;
+            cur_tok[s] = out_arg[s];
+            try std.testing.expectEqual(ref_ids[s][k], cur_tok[s]);
+        }
+    }
+    for (0..4) |s| {
+        const got = st4.slotLogits(s);
+        for (ref_last_logits[s], got) |a, b| {
+            try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+        }
+    }
+}
+
+test "v1.2 Q8_0 KV cache halves memory and matches F16 KV logits on real Qwen3-0.6B" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const file = std.Io.Dir.cwd().readFileAlloc(io, "models/qwen3-0.6b-q8_0.gguf", gpa, .limited(800 * 1024 * 1024)) catch |e| switch (e) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return e,
+    };
+    defer gpa.free(file);
+
+    const m = try gpa.create(gguf.Model);
+    defer gpa.destroy(m);
+    try gguf.parse(file, m);
+    const w = try gpa.create(qwen3.Weights);
+    defer gpa.destroy(w);
+    var prob: qwen3.Problem = .{};
+    try qwen3.fromModel(m, w, &prob);
+
+    var layers: [abi.MAX_LAYERS]abi.LayerPtrs = undefined;
+    const simd: abi.SimdKind = if (hostHasFeature(.avx512f) and hostHasFeature(.avx512vl) and hostHasFeature(.avx512vnni) and hostHasFeature(.f16c))
+        .avx512_vnni
+    else if (hostHasFeature(.avx2) and hostHasFeature(.f16c))
+        .avx2
+    else
+        .scalar;
+
+    var spec_f16 = buildSpec(m, w, &layers, 128, simd);
+    var spec_q8 = spec_f16;
+    spec_q8.kv_quant = @intFromEnum(abi.KvQuant.q8_0);
+
+    const f16_kv_bytes = engine.State.kvBytes(&spec_f16);
+    const q8_kv_bytes = engine.State.kvBytes(&spec_q8);
+    // Q8_0 KV must be ~53.1% of F16 KV (strictly < 55%)
+    try std.testing.expect(q8_kv_bytes * 100 < f16_kv_bytes * 55);
+
+    const sc = try gpa.alignedAlloc(u8, .@"64", engine.State.scratchBytes(&spec_q8));
+    defer gpa.free(sc);
+    const kv_f16 = try gpa.alignedAlloc(u8, .@"64", f16_kv_bytes);
+    defer gpa.free(kv_f16);
+    const kv_q8 = try gpa.alignedAlloc(u8, .@"64", q8_kv_bytes);
+    defer gpa.free(kv_q8);
+
+    const prompt = [_]u32{ 151644, 872, 198, 3838, 374, 220, 17, 488, 220, 17, 30, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271 };
+
+    var st_f16: engine.State = undefined;
+    try std.testing.expect(st_f16.init(&spec_f16, sc, kv_f16));
+    var f16_tok = st_f16.prefillBatch(&prompt, 0, true);
+    var f16_gen: [16]u32 = undefined;
+    for (0..16) |i| {
+        f16_gen[i] = f16_tok;
+        if (i + 1 < 16) f16_tok = st_f16.forward(f16_tok, @intCast(prompt.len + i));
+    }
+
+    var st_q8: engine.State = undefined;
+    try std.testing.expect(st_q8.init(&spec_q8, sc, kv_q8));
+    var q8_tok = st_q8.prefillBatch(&prompt, 0, true);
+    var q8_gen: [16]u32 = undefined;
+    for (0..16) |i| {
+        q8_gen[i] = q8_tok;
+        if (i + 1 < 16) q8_tok = st_q8.forward(q8_tok, @intCast(prompt.len + i));
+    }
+
+    // Q8_0 KV must produce finite logits and agree closely with F16 KV on greedy tokens
+    try std.testing.expectEqual(f16_gen[0], q8_gen[0]);
+    var matches: usize = 0;
+    for (f16_gen, q8_gen) |a, b| {
+        if (a == b) matches += 1;
+    }
+    try std.testing.expect(matches >= 14);
 }

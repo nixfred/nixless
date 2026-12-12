@@ -9,6 +9,7 @@ const idt = @import("idt.zig");
 const mb2 = @import("mb2.zig");
 const panic_mod = @import("panic.zig");
 const pmm = @import("pmm.zig");
+const pmu = @import("pmu.zig");
 const vmm = @import("vmm.zig");
 const acpi = @import("acpi.zig");
 const clock = @import("clock.zig");
@@ -109,6 +110,7 @@ export fn kmain(mb2_info: u64) callconv(.c) noreturn {
 
     smp.start(&a);
     smp.parallelSumTest();
+    pmu.init(info.cmdline);
     infer.initIfLoaded(gg, info.cmdline);
     panicTest(build_options.panic_test);
     if (!server.runIfNicPresent(info.cmdline)) {
