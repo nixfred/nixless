@@ -70,7 +70,8 @@ fn findLowRamTop() u64 {
     var top: u64 = 0;
     for (fwcfg.e820[0..fwcfg.e820_count]) |e| {
         if (e.kind == 1 and e.base < 0x1_0000_0000) {
-            const end = @min(e.base + e.length, 0x1_0000_0000);
+            const r_end = std.math.add(u64, e.base, e.length) catch continue;
+            const end = @min(r_end, 0x1_0000_0000);
             if (end > top) top = end;
         }
     }
@@ -80,26 +81,37 @@ fn findLowRamTop() u64 {
 fn findTopRam() u64 {
     var top: u64 = 0;
     for (fwcfg.e820[0..fwcfg.e820_count]) |e| {
-        if (e.kind == 1 and e.base + e.length > top) top = e.base + e.length;
+        if (e.kind == 1) {
+            const end = std.math.add(u64, e.base, e.length) catch continue;
+            if (end > top) top = end;
+        }
     }
     return top;
 }
 
 /// Choose a physical address for a `size`-byte model: prefer RAM above 4 GiB when
-/// present, mapped, and large enough, else place below 4 GiB above `min_low` and below `acpi_base`.
+/// present, mapped, and large enough, else place below 4 GiB inside a type-1 e820 RAM region
+/// above `min_low` and below `acpi_base`.
 fn placeModel(size: u64, min_low: u64, acpi_base: u64, mapped_top: u64) ?u64 {
-    const aligned_sz = (size + 4095) & ~@as(u64, 4095);
+    const aligned_sz = (std.math.add(u64, size, 4095) catch return null) & ~@as(u64, 4095);
     // Pass 1: prefer RAM >= 4 GiB so multi-GiB models never compete with low memory.
     for (fwcfg.e820[0..fwcfg.e820_count]) |e| {
         if (e.kind == 1 and e.base >= 0x1_0000_0000) {
-            const start = (e.base + 4095) & ~@as(u64, 4095);
-            const end = e.base + e.length;
-            if (start + aligned_sz <= end and start + aligned_sz <= mapped_top) return start;
+            const start = (std.math.add(u64, e.base, 4095) catch continue) & ~@as(u64, 4095);
+            const end = std.math.add(u64, e.base, e.length) catch continue;
+            const need_end = std.math.add(u64, start, aligned_sz) catch continue;
+            if (need_end <= end and need_end <= mapped_top) return start;
         }
     }
-    // Pass 2: below 4 GiB, between min_low and acpi_base.
-    const start = (min_low + 0x1F_FFFF) & ~@as(u64, 0x1F_FFFF); // 2 MiB aligned
-    if (start + aligned_sz <= acpi_base) return start;
+    // Pass 2: below 4 GiB, inside a usable type-1 e820 entry between min_low and acpi_base.
+    for (fwcfg.e820[0..fwcfg.e820_count]) |e| {
+        if (e.kind != 1 or e.base >= acpi_base) continue;
+        const r_end = @min(std.math.add(u64, e.base, e.length) catch continue, acpi_base);
+        const lo = @max(e.base, min_low);
+        const start = (std.math.add(u64, lo, 0x1F_FFFF) catch continue) & ~@as(u64, 0x1F_FFFF); // 2 MiB aligned
+        const need_end = std.math.add(u64, start, aligned_sz) catch continue;
+        if (need_end <= r_end) return start;
+    }
     return null;
 }
 
@@ -176,7 +188,7 @@ export fn fw_main() callconv(.c) noreturn {
 
     // Step 10: Build Multiboot2-format handoff structure at MB2_INFO_PA and jump to _start64.
     // Reserve firmware low RAM (PTs 0x10000, firmware 0x20000..0x7C000, extra PDs 0x80000, MB2 0x90000..0x94000).
-    var regions: [fwcfg.MAX_E820 + 8]mb2_build.MemRegion = undefined;
+    var regions: [fwcfg.MAX_E820 + 16]mb2_build.MemRegion = undefined;
     const n_regions = mb2_build.buildRegions(fwcfg.e820[0..fwcfg.e820_count], 0x0001_0000, MB2_INFO_PA + 16384, acpi_res.high_base, acpi_res.high_end, &regions);
 
     const mb2_buf: []u8 = @as([*]u8, @ptrFromInt(MB2_INFO_PA))[0..16384];

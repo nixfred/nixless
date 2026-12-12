@@ -1,5 +1,6 @@
 //! The TSC is the clock (PRD section 7, Time). Calibrated once against the
 //! ACPI PM timer (3.579545 MHz) over a short, bounded window.
+const std = @import("std");
 const cpu = @import("cpu.zig");
 const serial = @import("serial.zig");
 
@@ -102,17 +103,20 @@ pub fn calibrate(pm_port: u16, pm32: bool) bool {
 
 pub fn uptimeUs() u64 {
     if (tsc_khz == 0) return 0;
-    return (rdtsc() - tsc_at_entry) * 1000 / tsc_khz;
+    const delta: u128 = rdtsc() -% tsc_at_entry;
+    return @intCast((delta * 1000) / tsc_khz);
 }
 
-/// Busy-wait. Boot-time only (INIT-SIPI timing); bounded by construction.
+/// Busy-wait. Boot-time only (INIT-SIPI timing); bounded and wrap-safe by construction.
 pub fn delayUs(us: u64) void {
-    const end = rdtsc() + usToTsc(us);
-    while (rdtsc() < end) cpu.pause();
+    const t0 = rdtsc();
+    const span = usToTsc(us);
+    while ((rdtsc() -% t0) < span) cpu.pause();
 }
 
 pub fn usToTsc(us: u64) u64 {
-    return us * tsc_khz / 1000;
+    const ticks: u128 = (@as(u128, us) * tsc_khz) / 1000;
+    return @intCast(@min(ticks, std.math.maxInt(u64)));
 }
 
 pub fn tscInvariant() bool {

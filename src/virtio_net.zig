@@ -344,10 +344,11 @@ pub fn pollRx(dst: []u8) ?usize {
     const elem = rxq.used_ring[slot];
     rxq.last_used +%= 1;
 
-    const id: u16 = @truncate(elem.id);
-    const total: usize = elem.len;
     var out_len: ?usize = null;
-    if (id < rxq.size and total > NET_HDR_LEN and total <= BUF_STRIDE) {
+    if (elem.id >= rxq.size) return null;
+    const id: u16 = @intCast(elem.id);
+    const total: usize = elem.len;
+    if (total > NET_HDR_LEN and total <= BUF_STRIDE) {
         const cap = BUF_STRIDE - NET_HDR_LEN;
         const frame_len = @min(total - NET_HDR_LEN, @min(dst.len, cap));
         const src: [*]const u8 = @ptrFromInt(rxq.buf_base + @as(u64, id) * BUF_STRIDE + NET_HDR_LEN);
@@ -358,21 +359,19 @@ pub fn pollRx(dst: []u8) ?usize {
     }
 
     // Recycle buffer into RX avail ring.
-    if (id < rxq.size) {
-        rxq.desc[id] = .{
-            .addr = rxq.buf_base + @as(u64, id) * BUF_STRIDE,
-            .len = BUF_STRIDE,
-            .flags = VRING_DESC_F_WRITE,
-            .next = 0,
-        };
-        const a_slot = rxq.avail_shadow & (rxq.size - 1);
-        rxq.avail_ring[a_slot] = id;
-        rxq.avail_shadow +%= 1;
-        fence();
-        rxq.avail_idx.* = rxq.avail_shadow;
-        fence();
-        rxq.notify.* = 0;
-    }
+    rxq.desc[id] = .{
+        .addr = rxq.buf_base + @as(u64, id) * BUF_STRIDE,
+        .len = BUF_STRIDE,
+        .flags = VRING_DESC_F_WRITE,
+        .next = 0,
+    };
+    const a_slot = rxq.avail_shadow & (rxq.size - 1);
+    rxq.avail_ring[a_slot] = id;
+    rxq.avail_shadow +%= 1;
+    fence();
+    rxq.avail_idx.* = rxq.avail_shadow;
+    fence();
+    rxq.notify.* = 0;
     return out_len;
 }
 
@@ -383,8 +382,8 @@ pub fn reclaimTx() void {
         const slot = txq.last_used & (txq.size - 1);
         const elem = txq.used_ring[slot];
         txq.last_used +%= 1;
-        const id: u16 = @truncate(elem.id);
-        if (id < txq.size) {
+        if (elem.id < txq.size) {
+            const id: u16 = @intCast(elem.id);
             const bit = @as(u64, 1) << @as(u6, @intCast(id));
             if ((tx_in_use & bit) != 0 and tx_free_count < txq.size) {
                 tx_in_use &= ~bit;

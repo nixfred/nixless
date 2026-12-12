@@ -1056,3 +1056,59 @@ test "v1.1 prefillBatch is bit-identical to sequential forwardEx across chunks a
         for (ref_logits65, st.logits) |a, c| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(c)));
     }
 }
+
+test "hardening regressions: math edge cases, K-quant alignment, prefill overflow, min_p=1.0, and NaN-safe sampling/logprobs" {
+    // 1. silu(-inf) and very negative x return 0.0 (never NaN); huge sinCosF64 never panics.
+    try std.testing.expectEqual(@as(f32, 0.0), math.silu(-std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 0.0), math.silu(-100.0));
+    const sc_huge = math.sinCosF64(1e308);
+    try std.testing.expect(std.math.isNan(sc_huge.s) and std.math.isNan(sc_huge.c));
+    const sc_inf = math.sinCosF64(std.math.inf(f64));
+    try std.testing.expect(std.math.isNan(sc_inf.s) and std.math.isNan(sc_inf.c));
+
+    // 2. State.init rejects K-quant weights when inner dims are not multiples of 256.
+    const gpa = std.testing.allocator;
+    const m = try gpa.create(gguf.Model);
+    defer gpa.destroy(m);
+    try gguf.parse(@embedFile("mini-qwen3.gguf"), m);
+    const w = try gpa.create(qwen3.Weights);
+    defer gpa.destroy(w);
+    var prob: qwen3.Problem = .{};
+    try qwen3.fromModel(m, w, &prob);
+
+    var layers: [abi.MAX_LAYERS]abi.LayerPtrs = undefined;
+    var spec = buildSpec(m, w, &layers, 32, .scalar);
+    const scratch = try gpa.alignedAlloc(u8, .@"64", engine.State.scratchBytes(&spec));
+    defer gpa.free(scratch);
+    const kv = try gpa.alignedAlloc(u8, .@"64", engine.State.kvBytes(&spec));
+    defer gpa.free(kv);
+
+    var bad_spec = spec;
+    bad_spec.t_out = @intFromEnum(abi.QuantKind.q4_k); // mini-qwen3 has n_embd=64 (not multiple of 256)
+    var st: engine.State = undefined;
+    try std.testing.expect(!st.init(&bad_spec, scratch, kv));
+
+    // 3. prefillBatch handles start_pos near maxInt(u32) without overflow.
+    try std.testing.expect(st.init(&spec, scratch, kv));
+    try std.testing.expectEqual(@as(u32, 0), st.prefillBatch(&.{ 1, 2 }, std.math.maxInt(u32), true));
+
+    // 4. min_p = 1.0 (min_p_x1000 = 1000) keeps only top-1; NaN at logits[0] never wins greedy or stochastic sampling.
+    for (st.logits) |*v| v.* = -5.0;
+    st.logits[0] = std.math.nan(f32);
+    st.logits[7] = 10.0;
+    st.logits[8] = 9.0;
+    var rng: u64 = 0x123456789ABCDEF0;
+    try std.testing.expectEqual(@as(u32, 7), st.sampleEx(0, 1000, 0, 0, 1000, null, 0, &rng));
+    for (0..8) |_| {
+        try std.testing.expectEqual(@as(u32, 7), st.sampleEx(2000, 1000, 0, 1000, 1000, null, 0, &rng));
+    }
+
+    // 5. topLogprobs survives NaN logits and returns 0 when all logits are -inf.
+    var lp_ids: [4]u32 = undefined;
+    var lp_vals: [4]i32 = undefined;
+    const got_lp = st.topLogprobs(4, &lp_ids, &lp_vals);
+    try std.testing.expect(got_lp >= 2);
+    try std.testing.expectEqual(@as(u32, 7), lp_ids[0]);
+    for (st.logits) |*v| v.* = -std.math.inf(f32);
+    try std.testing.expectEqual(@as(u32, 0), st.topLogprobs(4, &lp_ids, &lp_vals));
+}

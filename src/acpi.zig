@@ -50,16 +50,30 @@ fn parseMadt(a: u64, info: *Info) void {
         if (elen < 2) break;
         switch (kind) {
             0 => { // processor local APIC: acpi id, apic id, flags (bit 0 enabled, bit 1 online-capable)
-                const flags = rd32(p + 4);
-                if (flags & 3 != 0 and info.cpu_count < MAX_CPUS) {
-                    info.apic_ids[info.cpu_count] = rd8(p + 3);
-                    info.cpu_count += 1;
+                if (elen >= 8) {
+                    const flags = rd32(p + 4);
+                    if (flags & 3 != 0 and info.cpu_count < MAX_CPUS) {
+                        info.apic_ids[info.cpu_count] = rd8(p + 3);
+                        info.cpu_count += 1;
+                    }
                 }
             },
-            1 => if (info.ioapic_addr == 0) {
+            1 => if (elen >= 8 and info.ioapic_addr == 0) {
                 info.ioapic_addr = rd32(p + 4);
             },
-            5 => info.lapic_addr = rd64(p + 4), // local APIC address override
+            5 => if (elen >= 12) {
+                info.lapic_addr = rd64(p + 4); // local APIC address override
+            },
+            9 => { // processor local x2APIC (accept IDs < 256 in xAPIC mode)
+                if (elen >= 16) {
+                    const x2_id = rd32(p + 4);
+                    const flags = rd32(p + 8);
+                    if (flags & 3 != 0 and x2_id < 256 and info.cpu_count < MAX_CPUS) {
+                        info.apic_ids[info.cpu_count] = @intCast(x2_id);
+                        info.cpu_count += 1;
+                    }
+                }
+            },
             else => {},
         }
         p += elen;
@@ -67,8 +81,14 @@ fn parseMadt(a: u64, info: *Info) void {
 }
 
 fn parseFadt(a: u64, info: *Info) void {
-    info.pm_timer_port = @truncate(rd32(a + 76)); // PM_TMR_BLK
-    info.pm_timer_32bit = rd32(a + 112) & (1 << 8) != 0; // FADT flags: TMR_VAL_EXT
+    const len = rd32(a + 4);
+    if (len >= 80) info.pm_timer_port = @truncate(rd32(a + 76)); // PM_TMR_BLK
+    if (len >= 116) info.pm_timer_32bit = rd32(a + 112) & (1 << 8) != 0; // FADT flags: TMR_VAL_EXT
+    // Fall back to 64-bit GAS X_PM_TMR_BLK (offset 208, space 1 = System I/O) on UEFI/ACPI 2+ tables.
+    if (info.pm_timer_port == 0 and len >= 220 and rd8(a + 208) == 1) {
+        const gas_addr = rd64(a + 212);
+        if (gas_addr > 0 and gas_addr <= 0xFFFF) info.pm_timer_port = @intCast(gas_addr);
+    }
 }
 
 /// PCI Firmware Spec section 4.1.2: MCFG allocation entries begin at offset 44 (16 bytes each).

@@ -282,6 +282,7 @@ pub const Int32Array = struct {
     count: usize,
 
     pub fn get(self: Int32Array, idx: usize) i32 {
+        if (idx >= self.count) return 0;
         return std.mem.readInt(i32, self.buf[idx * 4 ..][0..4], .little);
     }
 };
@@ -339,7 +340,8 @@ pub fn parse(file: []const u8, out: *Model) Error!void {
     }
 
     const a: usize = @intCast(out.alignment);
-    out.data_start = (r.pos + a - 1) / a * a;
+    const aligned_pos = std.math.add(usize, r.pos, a - 1) catch return error.Truncated;
+    out.data_start = (aligned_pos / a) * a;
     if (out.data_start > file.len) return error.Truncated;
     const data_len: u64 = file.len - out.data_start;
 

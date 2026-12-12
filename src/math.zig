@@ -110,6 +110,7 @@ pub fn sinCosF64(x: f64) SinCos {
     const pio2_lo: f64 = 2.02226624879595063154e-21;
 
     const qf = @round(x * inv_pio2);
+    if (!std.math.isFinite(qf) or @abs(qf) >= 9.0e18) return .{ .s = std.math.nan(f64), .c = std.math.nan(f64) };
     const q: i64 = @intFromFloat(qf);
     const r = ((x - qf * pio2_hi) - qf * pio2_mid) - qf * pio2_lo;
     const r2 = r * r;
@@ -143,5 +144,6 @@ pub fn sinCosF64(x: f64) SinCos {
 }
 
 pub inline fn silu(x: f32) f32 {
+    if (x <= -88.0) return 0.0;
     return x / (1.0 + expf(-x));
 }

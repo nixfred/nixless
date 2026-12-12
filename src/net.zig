@@ -733,9 +733,10 @@ pub const Stack = struct {
         if (c.state == .syn_rcvd) {
             _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, TCP_SYN | TCP_ACK, wnd, &.{}, true);
         } else if (c.tx_sent > 0) {
-            const take = @min(c.tx_sent, c.effectiveMss());
-            const include_fin = (take == c.tx_sent and c.tx_sent == c.tx_len and c.fin_sent and !c.fin_acked);
-            const flags: u8 = TCP_ACK | TCP_PSH | (if (include_fin) TCP_FIN else 0);
+            const max_take = if (c.peer_wnd == 0) @as(usize, 1) else c.effectiveMss();
+            const take = @min(c.tx_sent, max_take);
+            const include_fin = (c.peer_wnd > 0 and take == c.tx_sent and c.tx_sent == c.tx_len and c.fin_sent and !c.fin_acked);
+            const flags: u8 = TCP_ACK | (if (c.peer_wnd > 0) TCP_PSH else 0) | (if (include_fin) TCP_FIN else 0);
             _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, flags, wnd, c.tx_buf[0..take], false);
         } else if (c.fin_sent and !c.fin_acked) {
             _ = self.sendTcpRaw(mac, c.peer_ip, c.peer_port, c.snd_una, c.rcv_nxt, TCP_FIN | TCP_ACK, wnd, &.{}, false);
@@ -1071,14 +1072,13 @@ pub const Stack = struct {
         const c = &self.conns[slot];
         c.peer_mac = src_mac;
 
-        // Handle TIME_WAIT: fresh SYN recycles the slot immediately; stray FIN gets re-ACKed.
+        // Handle TIME_WAIT: ignore RST (RFC 1337); recycle only on fresh SYN past rcv_nxt; re-ACK stray FIN.
         if (c.state == .time_wait) {
-            if ((flags & TCP_RST) != 0) {
-                c.reset();
-                return;
-            }
+            if ((flags & TCP_RST) != 0) return;
             if ((flags & TCP_SYN) != 0 and (flags & TCP_ACK) == 0) {
-                self.acceptSyn(slot, src_mac, src_ip, src_port, seq, wnd, seg, data_off, now_us);
+                if (seqAfter(seq +% 1, c.rcv_nxt)) {
+                    self.acceptSyn(slot, src_mac, src_ip, src_port, seq, wnd, seg, data_off, now_us);
+                }
                 return;
             }
             if ((flags & TCP_FIN) != 0) {
@@ -1276,8 +1276,10 @@ pub const Stack = struct {
             } else {
                 const ahead_fin = seg_end_seq -% c.rcv_nxt;
                 if (ahead_fin > 0 and ahead_fin < TCP_RX_CAP) {
-                    c.ooo_fin_seen = true;
-                    c.ooo_fin_seq = seg_end_seq;
+                    if (!c.ooo_fin_seen or seqAfter(seg_end_seq, c.ooo_fin_seq)) {
+                        c.ooo_fin_seen = true;
+                        c.ooo_fin_seq = seg_end_seq;
+                    }
                 }
             }
         }
@@ -1416,6 +1418,8 @@ pub const Stack = struct {
                     self.dhcp_retry_at_us = now_us + 2_000_000;
                     self.sendDhcp(3, self.ip, if (!isZeroIp(self.dhcp_server_ip)) self.dhcp_server_ip else null);
                     next_us = minDeadline(next_us, 2_000_000);
+                } else {
+                    next_us = minDeadline(next_us, self.dhcp_renew_at_us - now_us);
                 }
             },
         }
@@ -1482,9 +1486,26 @@ pub const Stack = struct {
                 }
             }
 
+            // Retry queued FIN if initial TX ring send failed (prevents fin_wait_1 / last_ack leak).
+            if (c.fin_queued and !c.fin_sent and !c.retrans_active and !c.zwp_active) {
+                self.tcpPumpTx(slot, now_us);
+                if (!c.fin_sent) {
+                    if (now_us -| c.state_enter_us >= IDLE_TIMEOUT_US) {
+                        self.tcpAbort(slot);
+                        continue;
+                    }
+                    next_us = minDeadline(next_us, c.rto_us);
+                    continue;
+                }
+            }
+
             // Keep-alive / idle connection timeout (30 s)
             if (!c.retrans_active and !c.zwp_active) {
                 if (now_us -| c.last_activity_us >= IDLE_TIMEOUT_US) {
+                    if (c.state == .fin_wait_1 or c.state == .last_ack) {
+                        self.tcpAbort(slot);
+                        continue;
+                    }
                     self.tcpClose(slot, now_us);
                     next_us = minDeadline(next_us, c.rto_us);
                 } else {

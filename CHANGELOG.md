@@ -2,6 +2,15 @@
 
 All notable milestones for Nixless are documented here.
 
+## [Unreleased]
+
+### Fixed
+- **Full-Codebase Static Audit & Hardening Pass (20 files + 4 new regression suites, 37/37 tests)**:
+  - **Kernel Core & SMP (`src/cpu.zig`, `src/clock.zig`, `src/vmm.zig`, `src/acpi.zig`, `src/pmm.zig`, `src/lapic.zig`)**: Re-enable interrupts (`sti`) before returning from `cpu.sleepUntil` when the wake condition is already met; switch `clock.uptimeUs`/`usToTsc` to `u128` intermediates and wrap-safe `delayUs` deltas; harden `vmm.classify` (reserved/MMIO overrides RAM in mixed 2 MiB windows), `vmm.mapMmio` (override present 2 MiB WB entries to uncached + `invlpg`), and `vmm.registerGuard` bounds; add ACPI MADT entry length checks + x2APIC type 9 (`id < 256`) and FADT `X_PM_TMR_BLK` fallback; add overflow-checked `std.math.add` in PMM and VMM memory map scans; wait for LAPIC ICR Delivery Status idle before writing IPI registers.
+  - **Custom q35 BIOS (`fw/main.zig`, `fw/pci.zig`, `fw/mb2_build.zig`, `fw/fwcfg.zig`, `fw/q35.zig`)**: Use 16-bit PCI Command writes (`ecamPtr16`) so W1C Status bits are not cleared; mask I/O BAR sizing to 16 bits; walk type-1 e820 entries in `placeModel` pass 2 with overflow-checked range adds; expand e820 carve buffers (`MAX_E820 + 16`); check `src_b.pa + src_off` overflow in `fw_cfg` `COMMAND_WRITE_POINTER`; align SMRAMC `D_LCK` comment with register bit 4.
+  - **VirtIO-Net, TCP/IP & HTTP/SSE (`src/virtio_net.zig`, `src/net.zig`, `src/http.zig`, `src/server.zig`)**: Bounds-check full `u32` VirtIO used-ring descriptor IDs before truncating to `u16`; schedule DHCP T1 renewal deadline in `onTick` while `.bound`; clamp zero-window TCP retransmits to 1-byte probes; retry unsent queued FINs and abort stuck `fin_wait_1`/`last_ack` slots; ignore RST in `TIME_WAIT` (RFC 1337) and require fresh SYN sequence for `TIME_WAIT` recycling; keep out-of-order FIN monotonic; combine RFC 8259 UTF-16 JSON surrogate pairs (`\uD800..DBFF` + `\uDC00..DFFF`), reject lone surrogates, unescaped control chars `< 0x20`, and overlong/excess `stop` entries; check `BufWriter.overflow` on JSON and SSE responses, abort keep-alive sockets on partial `enqueueReliable` failures, guard every `handleQueuedInfer` close/abort with `connMatches(slot, gen)`, compact disconnected queued jobs in `pumpNetwork`, and remove length early-out in `authOk`.
+  - **GGUF, Tokenizer, Math & Engine (`src/gguf.zig`, `src/qwen3.zig`, `src/tokenizer.zig`, `src/math.zig`, `src/engine.zig`)**: Bounds-check `Int32Array.get` and overflow-check `data_start` alignment; saturating add for `weight_bytes`; validate `bos`/`eos`/`unk` token IDs `< n_vocab` and overflow-safe merge length checks in tokenizer; make `math.silu(-inf)` return `0.0` (not `NaN`) and guard `sinCosF64` before `@intFromFloat`; enforce 256-column alignment for `Q4_K`/`Q6_K` in `State.init`, checked add in `prefillBatch`, `min_p = 1.0` (`min_p_x1000 <= 1000`), and NaN/`-inf`-safe greedy/stochastic sampling and `topLogprobs`.
+
 ## [1.1.0] - 2026-12-10
 
 Performance release: 4-row vectorized `Q4_K`/`Q6_K` SIMD kernels, register-blocked batched prefill GEMM engine, and boot-time arena pre-faulting.

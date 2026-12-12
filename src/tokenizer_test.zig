@@ -65,3 +65,66 @@ test "qwen3 tokenizer matches llama-tokenize across the full golden corpus and r
         try std.testing.expectEqualStrings(c.text, dec_buf[0..total]);
     }
 }
+
+test "tokenizer rejects out-of-range bos_token_id with BadTokenizer" {
+    const gpa = std.testing.allocator;
+    // Build minimal valid GGUF v3 file with 2 tokens and bos_token_id = 99 (>= n_vocab).
+    var buf: [512]u8 = [_]u8{0} ** 512;
+    var off: usize = 0;
+    const put = struct {
+        fn bytes(dst: []u8, pos: *usize, s: []const u8) void {
+            @memcpy(dst[pos.* .. pos.* + s.len], s);
+            pos.* += s.len;
+        }
+        fn u32le(dst: []u8, pos: *usize, v: u32) void {
+            std.mem.writeInt(u32, dst[pos.*..][0..4], v, .little);
+            pos.* += 4;
+        }
+        fn u64le(dst: []u8, pos: *usize, v: u64) void {
+            std.mem.writeInt(u64, dst[pos.*..][0..8], v, .little);
+            pos.* += 8;
+        }
+        fn str(dst: []u8, pos: *usize, s: []const u8) void {
+            u64le(dst, pos, s.len);
+            bytes(dst, pos, s);
+        }
+    };
+
+    put.bytes(&buf, &off, "GGUF");
+    put.u32le(&buf, &off, 3); // version
+    put.u64le(&buf, &off, 0); // tensor_count
+    put.u64le(&buf, &off, 3); // kv_count
+
+    // KV 0: tokenizer.ggml.model = "gpt2" (string type 8)
+    put.str(&buf, &off, "tokenizer.ggml.model");
+    put.u32le(&buf, &off, 8);
+    put.str(&buf, &off, "gpt2");
+
+    // KV 1: tokenizer.ggml.tokens = ["a", "b"] (array type 9, elem type string 8)
+    put.str(&buf, &off, "tokenizer.ggml.tokens");
+    put.u32le(&buf, &off, 9);
+    put.u32le(&buf, &off, 8);
+    put.u64le(&buf, &off, 2);
+    put.str(&buf, &off, "a");
+    put.str(&buf, &off, "b");
+
+    // KV 1: tokenizer.ggml.bos_token_id = 99 (uint32 type 4)
+    put.str(&buf, &off, "tokenizer.ggml.bos_token_id");
+    put.u32le(&buf, &off, 4);
+    put.u32le(&buf, &off, 99);
+
+    // Pad to default 32-byte GGUF data alignment
+    off = (off + 31) & ~@as(usize, 31);
+
+    const model = try gpa.create(gguf.Model);
+    defer gpa.destroy(model);
+    try gguf.parse(buf[0..off], model);
+
+    const need = try tokenizer.Tokenizer.arenaBytes(model);
+    const arena = try gpa.alignedAlloc(u8, .@"16", need);
+    defer gpa.free(arena);
+    const tok = try gpa.create(tokenizer.Tokenizer);
+    defer gpa.destroy(tok);
+
+    try std.testing.expectError(error.BadTokenizer, tokenizer.Tokenizer.init(model, arena, tok));
+}

@@ -55,7 +55,7 @@ pub fn init() void {
     cfgWrite8(0, 0, 0, 0x96, 0x33); // PAM6: 0xE8000..0xEFFFF RW
 
     // Intel Q35 Datasheet, section 5.1.25 (SMRAMC, 0x9D):
-    //   Bit 4 (D_LCK=0, D_CLS=1 -> 0x10): keep SMRAM closed; Nixless never uses SMM.
+    //   Bit 4 (D_LCK=1 -> 0x10): lock SMRAM closed (also forces D_OPEN=0); Nixless never uses SMM.
     cfgWrite8(0, 0, 0, 0x9D, 0x10);
 
     // 2. ICH9 LPC Interface Bridge (Bus 0, Dev 31, Func 0; vendor 0x8086, device 0x2918).

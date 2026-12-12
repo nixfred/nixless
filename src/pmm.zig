@@ -62,8 +62,10 @@ pub fn init(info: mb2.Info) void {
     var placed = false;
     for (info.mmap) |r| {
         if (r.kind != @intFromEnum(mb2.MemType.available)) continue;
+        const r_end = std.math.add(u64, r.base, r.length) catch continue;
         const start = if (r.base > floor) r.base else floor;
-        if (start + bitmap_bytes <= r.base + r.length and start + bitmap_bytes <= 0x1_0000_0000) {
+        const bm_end = std.math.add(u64, start, bitmap_bytes) catch continue;
+        if (bm_end <= r_end and bm_end <= 0x1_0000_0000) {
             bitmap = @ptrFromInt(start);
             placed = true;
             break;
@@ -77,8 +79,10 @@ pub fn init(info: mb2.Info) void {
     free_frames = 0;
     for (info.mmap) |r| {
         if (r.kind != @intFromEnum(mb2.MemType.available)) continue;
-        var f = (r.base + FRAME - 1) / FRAME;
-        const end = (r.base + r.length) / FRAME;
+        const r_end = std.math.add(u64, r.base, r.length) catch continue;
+        const f_start = std.math.add(u64, r.base, FRAME - 1) catch continue;
+        var f = f_start / FRAME;
+        const end = r_end / FRAME;
         while (f < end) : (f += 1) {
             if (isUsed(f)) {
                 setFree(f);

@@ -323,8 +323,9 @@ pub fn loadAcpi(high_pool_base: u64, high_pool_size: u64) AcpiResult {
                 const dst_end = std.math.add(u64, dst_off, ptr_sz) catch io.fatal("E_NO_ACPI", "WRITE_POINTER overflow");
                 if (dst_end > dst_f.size or src_off > src_b.size) io.fatal("E_NO_ACPI", "WRITE_POINTER out of range");
                 if (ptr_sz != 1 and ptr_sz != 2 and ptr_sz != 4 and ptr_sz != 8) io.fatal("E_NO_ACPI", "WRITE_POINTER bad size");
+                const ptr_val = std.math.add(u64, src_b.pa, src_off) catch io.fatal("E_NO_ACPI", "WRITE_POINTER pa overflow");
                 var val_buf: [8]u8 align(8) = [_]u8{0} ** 8;
-                std.mem.writeInt(u64, &val_buf, src_b.pa + src_off, .little);
+                std.mem.writeInt(u64, &val_buf, ptr_val, .little);
                 if (!dmaWriteAt(dst_f.select, dst_off, @intFromPtr(&val_buf), ptr_sz)) {
                     io.fatal("E_NO_ACPI", "WRITE_POINTER DMA failed");
                 }

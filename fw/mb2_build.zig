@@ -152,8 +152,8 @@ pub fn buildRegions(
     acpi_end: u64,
     out: []MemRegion,
 ) usize {
-    var tmp1: [fwcfg.MAX_E820 + 8]MemRegion = undefined;
-    var tmp2: [fwcfg.MAX_E820 + 8]MemRegion = undefined;
+    var tmp1: [fwcfg.MAX_E820 + 16]MemRegion = undefined;
+    var tmp2: [fwcfg.MAX_E820 + 16]MemRegion = undefined;
     var n0: usize = 0;
     for (e820_list) |e| {
         if (e.length == 0 or n0 >= tmp1.len) continue;

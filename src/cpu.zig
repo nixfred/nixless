@@ -134,10 +134,14 @@ pub inline fn enableInterrupts() void {
 
 /// Sleep until an interrupt arrives, unless `cond` is already true.
 /// `sti; hlt` cannot lose a wakeup: STI takes effect after the next instruction.
+/// Always leaves interrupts enabled on return so callers are never stranded with IF=0.
 pub inline fn sleepUntil(comptime cond: fn () bool) void {
     while (true) {
         asm volatile ("cli" ::: .{ .memory = true });
-        if (cond()) return;
+        if (cond()) {
+            asm volatile ("sti" ::: .{ .memory = true });
+            return;
+        }
         asm volatile ("sti; hlt" ::: .{ .memory = true });
     }
 }

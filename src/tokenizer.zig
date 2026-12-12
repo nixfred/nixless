@@ -242,7 +242,7 @@ pub const Tokenizer = struct {
         const bos_raw = m.findUint("tokenizer.ggml.bos_token_id") orelse 0;
         const eos_raw = m.findUint("tokenizer.ggml.eos_token_id") orelse 0;
         const unk_raw = m.findUint("tokenizer.ggml.unknown_token_id") orelse 0;
-        if (bos_raw > std.math.maxInt(u32) or eos_raw > std.math.maxInt(u32) or unk_raw > std.math.maxInt(u32)) return error.BadTokenizer;
+        if (bos_raw >= n_vocab or eos_raw >= n_vocab or unk_raw >= n_vocab) return error.BadTokenizer;
 
         const tok_cap = try nextPow2(n_vocab * 2);
         const merge_cap = try nextPow2(@max(n_merges * 2, 16));
@@ -334,7 +334,7 @@ pub const Tokenizer = struct {
                 const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
                 const a = line[0..sp];
                 const b = line[sp + 1 ..];
-                if (a.len == 0 or b.len == 0 or a.len + b.len > concat_buf.len) continue;
+                if (a.len == 0 or b.len == 0 or a.len > concat_buf.len or b.len > concat_buf.len - a.len) continue;
                 const a_id = out.findToken(a) orelse continue;
                 const b_id = out.findToken(b) orelse continue;
                 @memcpy(concat_buf[0..a.len], a);

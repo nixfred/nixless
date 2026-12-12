@@ -301,7 +301,7 @@ pub fn fromModel(m: *const gguf.Model, w: *Weights, p: *Problem) error{Invalid}!
 
     c.primary_quant = w.layers[0].wq.kind;
     var total: u64 = 0;
-    for (m.tensors[0..m.tensor_count]) |t| total += t.nbytes;
+    for (m.tensors[0..m.tensor_count]) |t| total +|= t.nbytes;
     w.cfg = c;
     w.tok_embd = tok_embd;
     w.out_norm = out_norm;

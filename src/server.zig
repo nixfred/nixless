@@ -120,10 +120,31 @@ fn parseBearerToken(cmdline: []const u8) void {
 fn authOk(provided: []const u8) bool {
     if (bearer_token_len == 0) return true;
     const expected = bearer_token_buf[0..bearer_token_len];
-    if (provided.len != expected.len) return false;
-    var diff: u8 = 0;
-    for (provided, expected) |a, b| diff |= a ^ b;
+    var diff: u8 = if (provided.len == expected.len) 0 else 1;
+    for (expected, 0..) |eb, i| {
+        const pb: u8 = if (i < provided.len) provided[i] else 0;
+        diff |= pb ^ eb;
+    }
     return diff == 0;
+}
+
+/// Drop queued items whose TCP connections have closed so dead jobs never 503 new requests.
+fn compactInferQueue() void {
+    var kept: usize = 0;
+    var tmp: [net.MAX_CONNS]QueueItem = undefined;
+    for (0..q_count) |i| {
+        const item = infer_queue[(q_head + i) % net.MAX_CONNS];
+        if (connMatches(item.slot, item.gen)) {
+            tmp[kept] = item;
+            kept += 1;
+        } else if (slot_queued_gen[item.slot] == item.gen) {
+            slot_queued_gen[item.slot] = 0;
+        }
+    }
+    for (0..kept) |i| infer_queue[i] = tmp[i];
+    q_head = 0;
+    q_tail = kept % net.MAX_CONNS;
+    q_count = kept;
 }
 
 /// Enqueue `data` on `(slot, gen)`, pumping RX/timers if TX buffer is temporarily full.
@@ -153,7 +174,11 @@ fn enqueueReliable(slot: usize, gen: u64, data: []const u8) bool {
 
 fn sendSimple(slot: usize, gen: u64, code: u16, content_type: []const u8, body: []const u8, keep_alive: bool) bool {
     const wire = http.formatHttpResponse(&resp_wire_buf, code, content_type, body, keep_alive);
-    return enqueueReliable(slot, gen, wire);
+    if (!enqueueReliable(slot, gen, wire)) {
+        if (connMatches(slot, gen)) stack.tcpAbort(slot);
+        return false;
+    }
+    return true;
 }
 
 fn sendError(slot: usize, gen: u64, code: u16, msg: []const u8, err_type: []const u8, keep_alive: bool) void {
@@ -274,6 +299,7 @@ fn buildMetricsBody() []const u8 {
 fn pumpNetwork() void {
     drainRx();
     const now = clock.uptimeUs();
+    if (q_count > 0) compactInferQueue();
 
     for (0..net.MAX_CONNS) |slot| {
         const c = &stack.conns[slot];
@@ -436,6 +462,7 @@ fn sseTokenCallback(ctx_ptr: usize, _: u32, piece: []const u8) bool {
         dw.jsonStr(piece);
         dw.str(",\"finish_reason\":null}]}\n\n");
     }
+    if (dw.overflow) return false;
     const chunk = http.formatChunk(&sse_chunk_buf, dw.written());
     return enqueueReliable(ic.slot, ic.gen, chunk);
 }
@@ -464,12 +491,12 @@ fn handleQueuedInfer(item: QueueItem) void {
     const keep_alive = !item.close;
     if (!infer.engine_ready or !infer.have_tok) {
         sendError(item.slot, item.gen, 503, "model or tokenizer not loaded", "service_unavailable", keep_alive);
-        if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+        if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
         return;
     }
     if (!parsed_ok) {
         sendError(item.slot, item.gen, 400, "invalid JSON request body", "invalid_request_error", keep_alive);
-        if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+        if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
         return;
     }
 
@@ -492,20 +519,25 @@ fn handleQueuedInfer(item: QueueItem) void {
 
     if (params.stream) {
         const hdrs = if (keep_alive) http.SSE_HEADERS_KEEPALIVE else http.SSE_HEADERS_CLOSE;
-        if (!enqueueReliable(item.slot, item.gen, hdrs)) return;
+        if (!enqueueReliable(item.slot, item.gen, hdrs)) {
+            if (connMatches(item.slot, item.gen)) stack.tcpAbort(item.slot);
+            return;
+        }
         const res = infer.generate(prompt, &params, &gen_text_buf, &gen_ids_buf, null, sseTokenCallback, inferPollCallback, @intFromPtr(&cb_ctx)) catch |e| {
             request_errors_total += 1;
             var ew = http.BufWriter.init(&sse_data_buf);
             ew.str("data: {\"error\":{\"message\":");
             ew.jsonStr(if (e == error.PromptTooLong) "prompt exceeds context window" else "generation error");
             ew.str("}}\n\ndata: [DONE]\n\n");
-            _ = enqueueReliable(item.slot, item.gen, http.formatChunk(&sse_chunk_buf, ew.written()));
-            _ = enqueueReliable(item.slot, item.gen, "0\r\n\r\n");
-            if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+            const ok1 = !ew.overflow and enqueueReliable(item.slot, item.gen, http.formatChunk(&sse_chunk_buf, ew.written()));
+            const ok2 = ok1 and enqueueReliable(item.slot, item.gen, "0\r\n\r\n");
+            if (connMatches(item.slot, item.gen)) {
+                if (!ok2) stack.tcpAbort(item.slot) else if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+            }
             return;
         };
         if (res.aborted) {
-            if (connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+            if (connMatches(item.slot, item.gen)) stack.tcpAbort(item.slot);
             return;
         }
 
@@ -531,11 +563,11 @@ fn handleQueuedInfer(item: QueueItem) void {
             dw.jsonStr(res.finish_reason);
             dw.str("}]}\n\ndata: [DONE]\n\n");
         }
-        if (enqueueReliable(item.slot, item.gen, http.formatChunk(&sse_chunk_buf, dw.written()))) {
-            _ = enqueueReliable(item.slot, item.gen, "0\r\n\r\n");
-        }
-        if (!keep_alive and connMatches(item.slot, item.gen)) {
-            stack.tcpClose(item.slot, clock.uptimeUs());
+        const ok_end = !dw.overflow and
+            enqueueReliable(item.slot, item.gen, http.formatChunk(&sse_chunk_buf, dw.written())) and
+            enqueueReliable(item.slot, item.gen, "0\r\n\r\n");
+        if (connMatches(item.slot, item.gen)) {
+            if (!ok_end) stack.tcpAbort(item.slot) else if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
         }
         return;
     }
@@ -544,17 +576,17 @@ fn handleQueuedInfer(item: QueueItem) void {
     const res = infer.generate(prompt, &params, &gen_text_buf, &gen_ids_buf, lp_slice, null, inferPollCallback, @intFromPtr(&cb_ctx)) catch |e| switch (e) {
         error.PromptTooLong => {
             sendError(item.slot, item.gen, 413, "prompt longer than context window", "invalid_request_error", keep_alive);
-            if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
             return;
         },
         error.NotReady => {
             sendError(item.slot, item.gen, 503, "engine not ready", "service_unavailable", keep_alive);
-            if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
             return;
         },
         error.BadPrompt => {
             sendError(item.slot, item.gen, 400, "empty or invalid prompt", "invalid_request_error", keep_alive);
-            if (!keep_alive) stack.tcpClose(item.slot, clock.uptimeUs());
+            if (!keep_alive and connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
             return;
         },
     };
@@ -621,9 +653,15 @@ fn handleQueuedInfer(item: QueueItem) void {
     }
     w.str("}\n");
 
-    _ = sendSimple(item.slot, item.gen, 200, "application/json", w.written(), keep_alive);
-    if (!keep_alive and connMatches(item.slot, item.gen)) {
-        stack.tcpClose(item.slot, clock.uptimeUs());
+    if (w.overflow) {
+        sendError(item.slot, item.gen, 500, "response exceeds buffer size", "server_error", false);
+        if (connMatches(item.slot, item.gen)) stack.tcpClose(item.slot, clock.uptimeUs());
+        return;
+    }
+    if (sendSimple(item.slot, item.gen, 200, "application/json", w.written(), keep_alive)) {
+        if (!keep_alive and connMatches(item.slot, item.gen)) {
+            stack.tcpClose(item.slot, clock.uptimeUs());
+        }
     }
 }
 

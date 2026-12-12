@@ -630,6 +630,15 @@ pub const State = struct {
         if (aw_check % BLOCK != 0) return false;
         if (spec.simd_kind > @intFromEnum(abi.SimdKind.avx512_vnni)) return false;
 
+        // K-quant (Q4_K / Q6_K) weight matrices require 256-element super-block alignment on their inner dim.
+        if ((isKQuant(spec.t_tok_embd) or isKQuant(spec.t_out)) and spec.n_embd % BLOCK_K != 0) return false;
+        for (0..spec.n_layer) |li| {
+            const lp = &spec.layers[li];
+            if ((isKQuant(lp.t_wq) or isKQuant(lp.t_wk) or isKQuant(lp.t_wv) or isKQuant(lp.t_gate) or isKQuant(lp.t_up)) and spec.n_embd % BLOCK_K != 0) return false;
+            if (isKQuant(lp.t_wo) and aw_check % BLOCK_K != 0) return false;
+            if (isKQuant(lp.t_down) and spec.n_ff % BLOCK_K != 0) return false;
+        }
+
         const rope_base: f32 = @bitCast(spec.rope_base_bits);
         const eps: f32 = @bitCast(spec.eps_bits);
         if (!std.math.isFinite(rope_base) or rope_base <= 0.0) return false;
@@ -1093,12 +1102,13 @@ pub const State = struct {
         rmsnorm(self.xb, self.x, self.spec.out_norm, self.eps);
         self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, self.logits.ptr);
 
-        // 4. Greedy argmax (strictly greater => lowest ID wins ties, PRD 10.4)
+        // 4. Greedy argmax (strictly greater => lowest ID wins ties, PRD 10.4; NaN-safe)
         var best_id: u32 = 0;
-        var best_val: f32 = self.logits[0];
-        for (1..self.spec.vocab) |i| {
-            if (self.logits[i] > best_val) {
-                best_val = self.logits[i];
+        var best_val: f32 = -std.math.inf(f32);
+        for (0..self.spec.vocab) |i| {
+            const v = self.logits[i];
+            if (v > best_val) {
+                best_val = v;
                 best_id = @intCast(i);
             }
         }
@@ -1517,7 +1527,8 @@ pub const State = struct {
     /// Produces 0-ULP bit-identical KV states and logits to sequential `forwardEx` on Q8_0.
     pub fn prefillBatch(self: *State, tokens: []const u32, start_pos: u32, compute_logits: bool) u32 {
         if (tokens.len == 0) return 0;
-        if (@as(usize, start_pos) + tokens.len > self.spec.max_ctx) return 0;
+        const end_pos = std.math.add(usize, start_pos, tokens.len) catch return 0;
+        if (end_pos > self.spec.max_ctx) return 0;
         if (tokens.len == 1) return self.forwardEx(tokens[0], start_pos, compute_logits);
 
         const d: usize = self.spec.n_embd;
@@ -1651,10 +1662,11 @@ pub const State = struct {
                 self.dispatchMatvec(self.spec.out, self.spec.t_out, self.xb[0..d], self.spec.vocab, self.logits.ptr);
 
                 var best_id: u32 = 0;
-                var best_val: f32 = self.logits[0];
-                for (1..self.spec.vocab) |i| {
-                    if (self.logits[i] > best_val) {
-                        best_val = self.logits[i];
+                var best_val: f32 = -std.math.inf(f32);
+                for (0..self.spec.vocab) |i| {
+                    const v = self.logits[i];
+                    if (v > best_val) {
+                        best_val = v;
                         best_id = @intCast(i);
                     }
                 }
@@ -1699,8 +1711,8 @@ pub const State = struct {
 
         if (temp_x1000 == 0) {
             var best_id: u32 = 0;
-            var best_val: f32 = if (use_rep) penalizedLogit(self.logits[0], 0, pen, inv_pen, recent, recent_len) else self.logits[0];
-            for (1..vocab) |i| {
+            var best_val: f32 = -std.math.inf(f32);
+            for (0..vocab) |i| {
                 const v = if (use_rep) penalizedLogit(self.logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else self.logits[i];
                 if (v > best_val) {
                     best_val = v;
@@ -1710,7 +1722,7 @@ pub const State = struct {
             return best_id;
         }
 
-        // Fast bounded top-K selection (up to 64 candidates) -> O(vocab) with zero heap.
+        // Fast bounded top-K selection (zero-heap fixed top-64 candidate window; top_k=0 uses MAX_K=64).
         const MAX_K = 64;
         const k: usize = @min(if (top_k_in == 0 or top_k_in > MAX_K) MAX_K else top_k_in, vocab);
         var top_ids: [MAX_K]u32 = [_]u32{0} ** MAX_K;
@@ -1721,6 +1733,7 @@ pub const State = struct {
 
         for (0..vocab) |i| {
             const v = if (use_rep) penalizedLogit(self.logits[i], @intCast(i), pen, inv_pen, recent, recent_len) else self.logits[i];
+            if (std.math.isNan(v)) continue;
             if (count < k) {
                 top_ids[count] = @intCast(i);
                 top_vals[count] = v;
@@ -1749,6 +1762,8 @@ pub const State = struct {
             }
         }
 
+        if (count == 0) return 0;
+
         // Insertion-sort descending by logit (ties to lowest token ID).
         for (1..count) |i| {
             const kv = top_vals[i];
@@ -1775,7 +1790,7 @@ pub const State = struct {
 
         // Optional min-p filter (keep candidates with p >= min_p * p_max, always keeping top-1).
         var eff_count = count;
-        if (min_p_x1000 > 0 and min_p_x1000 < 1000) {
+        if (min_p_x1000 > 0 and min_p_x1000 <= 1000) {
             const thresh = probs[0] * (@as(f32, @floatFromInt(min_p_x1000)) / 1000.0);
             eff_count = 1;
             var new_sum = probs[0];
@@ -1836,6 +1851,7 @@ pub const State = struct {
 
         for (0..vocab) |i| {
             const v = self.logits[i];
+            if (std.math.isNan(v)) continue;
             if (v > max_l) max_l = v;
             if (count < k) {
                 top_ids[count] = @intCast(i);
@@ -1866,11 +1882,15 @@ pub const State = struct {
         }
 
         // Exact full-vocab log-sum-exp in f64 for golden logprob accuracy (PRD 14.3).
+        if (count == 0 or !std.math.isFinite(max_l)) return 0;
         var sum_exp: f64 = 0.0;
         for (0..vocab) |i| {
-            sum_exp += math.expF64(@as(f64, self.logits[i] - max_l));
+            const v = self.logits[i];
+            if (std.math.isNan(v)) continue;
+            sum_exp += math.expF64(@as(f64, v - max_l));
         }
         const lse: f64 = @as(f64, max_l) + math.lnF64(sum_exp);
+        if (!std.math.isFinite(lse)) return 0;
 
         for (1..count) |i| {
             const kv = top_vals[i];

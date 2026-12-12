@@ -5,6 +5,7 @@
 //!   - the kernel image is mapped with 4 KiB pages: text RX, rodata R, data RW,
 //!     all but text NX, and CR0.WP makes read-only really read-only;
 //!   - page 0 and every registered guard page are left unmapped.
+const std = @import("std");
 const mb2 = @import("mb2.zig");
 const pmm = @import("pmm.zig");
 const cpu = @import("cpu.zig");
@@ -29,6 +30,7 @@ var guard_count: usize = 0;
 
 /// Register a 4 KiB page that must stay unmapped. Call before init().
 pub fn registerGuard(addr: u64) void {
+    if (guard_count >= guards.len) @panic("E_VMM: guard page table full");
     guards[guard_count] = addr & ~@as(u64, 0xFFF);
     guard_count += 1;
 }
@@ -89,15 +91,19 @@ fn map2m(va: u64, flags: u64) void {
 const Kind = enum { ram, mmio, none };
 
 fn classify(base: u64, end: u64, info: mb2.Info) Kind {
-    var reserved = false;
+    var has_ram = false;
+    var has_reserved = false;
     for (info.mmap) |r| {
-        if (r.base >= end or r.base + r.length <= base) continue;
+        const r_end = std.math.add(u64, r.base, r.length) catch continue;
+        if (r.base >= end or r_end <= base) continue;
         switch (r.kind) {
-            1, 3, 4 => return .ram, // available, ACPI reclaimable, ACPI NVS
-            else => reserved = true,
+            1, 3, 4 => has_ram = true, // available, ACPI reclaimable, ACPI NVS
+            else => has_reserved = true,
         }
     }
-    if (reserved or end <= 0x1_0000_0000) return .mmio;
+    if (has_reserved) return .mmio;
+    if (has_ram) return .ram;
+    if (end <= 0x1_0000_0000) return .mmio;
     return .none;
 }
 
@@ -130,12 +136,15 @@ pub fn unmap4k(va: u64) void {
 pub fn mapMmio(pa: u64, len: u64) void {
     if (len == 0) return;
     const start = pa & ~(LARGE - 1);
-    const end = (pa + len + LARGE - 1) & ~(LARGE - 1);
+    const pa_end = std.math.add(u64, pa, len) catch return;
+    const end = (std.math.add(u64, pa_end, LARGE - 1) catch return) & ~(LARGE - 1);
     var va = start;
     while (va < end) : (va += LARGE) {
         const pd = pdFor(va);
         const idx: usize = @intCast((va >> 21) & 511);
-        if (pd[idx] & P == 0) {
+        const e = pd[idx];
+        const need_remap = (e & P == 0) or ((e & PS != 0) and (e & (PCD | PWT) != (PCD | PWT)));
+        if (need_remap) {
             pd[idx] = va | RW | NX | PCD | PWT | P | PS;
             asm volatile ("invlpg (%[a])"
                 :
@@ -158,7 +167,8 @@ pub fn init(info: mb2.Info) void {
     for (info.mmap) |r| {
         // Only memory counts toward the top; reserved holes above 4 GiB stay unmapped.
         const is_mem = r.kind == 1 or r.kind == 3 or r.kind == 4;
-        if (is_mem and r.base + r.length > top) top = r.base + r.length;
+        const r_end = std.math.add(u64, r.base, r.length) catch continue;
+        if (is_mem and r_end > top) top = r_end;
     }
     top = (top + LARGE - 1) & ~(LARGE - 1);
 

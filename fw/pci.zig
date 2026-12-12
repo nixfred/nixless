@@ -18,6 +18,15 @@ fn ecamPtr(bus: u8, dev: u8, func: u8, offset: u16) *volatile u32 {
     return @ptrFromInt(addr);
 }
 
+fn ecamPtr16(bus: u8, dev: u8, func: u8, offset: u16) *volatile u16 {
+    const addr = q35.ECAM_BASE +
+        ((@as(u64, bus) << 20) |
+        (@as(u64, dev) << 15) |
+        (@as(u64, func) << 12) |
+        (offset & 0xFFE));
+    return @ptrFromInt(addr);
+}
+
 fn alignUp64(v: u64, a: u64) ?u64 {
     if (a == 0 or (a & (a - 1)) != 0) return null;
     const added = std.math.add(u64, v, a - 1) catch return null;
@@ -39,9 +48,10 @@ const AllocState = struct {
 };
 
 fn assignEndpointBars(bus: u8, dev: u8, func: u8, st: *AllocState) void {
-    const cmd_ptr = ecamPtr(bus, dev, func, 0x04);
+    // 16-bit Command access at offset 0x04 so W1C Status bits at 0x06 are never cleared.
+    const cmd_ptr = ecamPtr16(bus, dev, func, 0x04);
     const orig_cmd = cmd_ptr.*;
-    cmd_ptr.* = orig_cmd & ~@as(u32, 0x03); // disable IO/MEM decode while sizing
+    cmd_ptr.* = orig_cmd & ~@as(u16, 0x03); // disable IO/MEM decode while sizing
 
     var bar_i: u8 = 0;
     var need_io = false;
@@ -60,8 +70,9 @@ fn assignEndpointBars(bus: u8, dev: u8, func: u8, st: *AllocState) void {
         }
 
         if (orig & 1 != 0) {
-            // I/O BAR
-            const size: u64 = @as(u32, (~(mask & 0xFFFF_FFFC)) +% 1);
+            // I/O BAR (16-bit I/O port space)
+            const mask16: u16 = @truncate(mask & 0xFFFC);
+            const size: u64 = if (mask16 != 0) @as(u16, (~mask16) +% 1) else 0;
             if (size > 0 and size <= 0x1000) {
                 if (alignUp64(st.io_cur, size)) |base| {
                     const end = std.math.add(u64, base, size) catch IO_LIMIT + 1;
@@ -108,7 +119,7 @@ fn assignEndpointBars(bus: u8, dev: u8, func: u8, st: *AllocState) void {
         }
     }
 
-    var new_cmd = orig_cmd | 0x04; // Bus Master
+    var new_cmd: u16 = orig_cmd | 0x04; // Bus Master
     if (need_io) new_cmd |= 0x01;
     if (need_mem) new_cmd |= 0x02;
     cmd_ptr.* = new_cmd;
@@ -158,7 +169,7 @@ fn scanBus(bus: u8, st: *AllocState) void {
                     (@as(u32, sec_bus) << 8) |
                     (@as(u32, sub_bus) << 16);
 
-                var br_cmd = ecamPtr(bus, dev, func, 0x04).* | 0x04;
+                var br_cmd: u16 = ecamPtr16(bus, dev, func, 0x04).* | 0x04;
                 if (st.io_cur > io_lo) {
                     const io_hi = (alignUp64(st.io_cur, 0x1000) orelse st.io_cur) - 1;
                     st.io_cur = io_hi + 1;
@@ -179,7 +190,7 @@ fn scanBus(bus: u8, st: *AllocState) void {
                     ecamPtr(bus, dev, func, 0x20).* = 0x0000_FFF0; // disabled
                 }
                 ecamPtr(bus, dev, func, 0x24).* = 0x0000_FFF0; // prefetchable window disabled
-                ecamPtr(bus, dev, func, 0x04).* = br_cmd;
+                ecamPtr16(bus, dev, func, 0x04).* = br_cmd;
                 continue;
             }
 

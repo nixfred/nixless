@@ -344,12 +344,28 @@ const JsonCursor = struct {
                         const d2 = hexDigit(self.src[self.pos + 2]) orelse return false;
                         const d3 = hexDigit(self.src[self.pos + 3]) orelse return false;
                         self.pos += 4;
-                        const cp: u21 = (@as(u21, d0) << 12) | (@as(u21, d1) << 8) | (@as(u21, d2) << 4) | d3;
+                        var cp: u21 = (@as(u21, d0) << 12) | (@as(u21, d1) << 8) | (@as(u21, d2) << 4) | d3;
+                        if (cp >= 0xD800 and cp <= 0xDBFF) {
+                            // Combine UTF-16 high + low surrogate pair (\uXXXX\uYYYY) per RFC 8259.
+                            if (self.pos + 6 > self.src.len or self.src[self.pos] != '\\' or self.src[self.pos + 1] != 'u') return false;
+                            self.pos += 2;
+                            const l0 = hexDigit(self.src[self.pos]) orelse return false;
+                            const l1 = hexDigit(self.src[self.pos + 1]) orelse return false;
+                            const l2 = hexDigit(self.src[self.pos + 2]) orelse return false;
+                            const l3 = hexDigit(self.src[self.pos + 3]) orelse return false;
+                            self.pos += 4;
+                            const lo: u21 = (@as(u21, l0) << 12) | (@as(u21, l1) << 8) | (@as(u21, l2) << 4) | l3;
+                            if (lo < 0xDC00 or lo > 0xDFFF) return false;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        } else if (cp >= 0xDC00 and cp <= 0xDFFF) {
+                            return false; // lone low surrogate
+                        }
                         writeUtf8(w, cp);
                     },
                     else => return false,
                 }
             } else {
+                if (c < 0x20) return false; // RFC 8259 forbids unescaped control characters
                 w.byte(c);
             }
         }
@@ -527,12 +543,12 @@ fn parseCommonField(c: *JsonCursor, key: []const u8, out: *ApiParams) ?bool {
         if (ch == '"') {
             if (out.stop_count < MAX_STOP_STRINGS) {
                 var sw = BufWriter.init(&out.stop_buf[out.stop_count]);
-                if (!c.readStringInto(&sw)) return false;
-                if (!sw.overflow and sw.pos > 0) {
+                if (!c.readStringInto(&sw) or sw.overflow) return false;
+                if (sw.pos > 0) {
                     out.stop_lens[out.stop_count] = sw.pos;
                     out.stop_count += 1;
                 }
-            } else if (!c.skipValue(1)) return false;
+            } else return false;
             return true;
         } else if (ch == '[') {
             c.pos += 1;
@@ -540,12 +556,12 @@ fn parseCommonField(c: *JsonCursor, key: []const u8, out: *ApiParams) ?bool {
             while (true) {
                 if (out.stop_count < MAX_STOP_STRINGS) {
                     var sw = BufWriter.init(&out.stop_buf[out.stop_count]);
-                    if (!c.readStringInto(&sw)) return false;
-                    if (!sw.overflow and sw.pos > 0) {
+                    if (!c.readStringInto(&sw) or sw.overflow) return false;
+                    if (sw.pos > 0) {
                         out.stop_lens[out.stop_count] = sw.pos;
                         out.stop_count += 1;
                     }
-                } else if (!c.skipValue(2)) return false;
+                } else return false;
                 if (c.expect(',')) continue;
                 return c.expect(']');
             }

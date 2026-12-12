@@ -403,3 +403,118 @@ test "JSON completions, ChatML, min_p/rep_penalty/logprobs_top, fixed4, and SSE 
     const chunk = http.formatChunk(&chunk_buf, "data: [DONE]\n\n");
     try std.testing.expectEqualStrings("e\r\ndata: [DONE]\n\n\r\n", chunk);
 }
+
+test "DHCP bound schedules T1 renewal in onTick, TIME_WAIT hardens RST/SYN, OOO FIN is monotonic, and failed FIN retries" {
+    const arena = try std.testing.allocator.alloc(u8, net.ARENA_BYTES);
+    defer std.testing.allocator.free(arena);
+
+    const FlakyTx = struct {
+        fail: bool = false,
+        count: usize = 0,
+        last_buf: [1600]u8 = undefined,
+        last_len: usize = 0,
+
+        fn tx(ctx: usize, frame: []const u8) bool {
+            const self: *@This() = @ptrFromInt(ctx);
+            if (self.fail or frame.len > self.last_buf.len) return false;
+            @memcpy(self.last_buf[0..frame.len], frame);
+            self.last_len = frame.len;
+            self.count += 1;
+            return true;
+        }
+    };
+
+    var cap: FlakyTx = .{};
+    const my_mac = [6]u8{ 0x52, 0x54, 0x00, 0x22, 0x33, 0x44 };
+    const peer_mac = [6]u8{ 0x10, 0x20, 0x30, 0x40, 0x50, 0x60 };
+    const my_ip = [4]u8{ 10, 0, 2, 15 };
+    const peer_ip = [4]u8{ 10, 0, 2, 2 };
+
+    // 1. DHCP .bound must return a non-null T1 renew deadline from onTick and trigger renewal at T1.
+    var st = net.Stack.init(my_mac, FlakyTx.tx, @intFromPtr(&cap), null, arena);
+    st.dhcp_state = .bound;
+    st.ip = my_ip;
+    st.mask = .{ 255, 255, 255, 0 };
+    st.gw = peer_ip;
+    st.dhcp_server_ip = peer_ip;
+    st.dhcp_renew_at_us = 1_800_000_000;
+    const wait1 = st.onTick(100_000);
+    try std.testing.expect(wait1 != null);
+    try std.testing.expectEqual(@as(u64, 1_800_000_000 - 100_000), wait1.?);
+    const tx_before_renew = cap.count;
+    _ = st.onTick(1_800_000_000);
+    try std.testing.expectEqual(net.DhcpState.request_sent, st.dhcp_state);
+    try std.testing.expectEqual(tx_before_renew + 1, cap.count);
+
+    // 2. OOO FIN monotonicity: earlier FIN does not clobber a higher-seq OOO FIN.
+    var seg: [256]u8 = undefined;
+    var fbuf: [320]u8 = undefined;
+    const s1 = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, 1000, 0, net.TCP_SYN, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, s1), 10_000);
+    const srv_isn = net.rd32be(cap.last_buf[34 + 4 .. 34 + 8]);
+    const s2 = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, 1001, srv_isn +% 1, net.TCP_ACK, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, s2), 20_000);
+    try std.testing.expectEqual(net.TcpState.established, st.conns[0].state);
+
+    const ooo_fin_hi = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, 1011, srv_isn +% 1, net.TCP_FIN | net.TCP_ACK, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, ooo_fin_hi), 21_000);
+    try std.testing.expect(st.conns[0].ooo_fin_seen);
+    try std.testing.expectEqual(@as(u32, 1011), st.conns[0].ooo_fin_seq);
+
+    const ooo_fin_lo = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, 1006, srv_isn +% 1, net.TCP_FIN | net.TCP_ACK, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, ooo_fin_lo), 22_000);
+    try std.testing.expectEqual(@as(u32, 1011), st.conns[0].ooo_fin_seq);
+
+    // 3. TIME_WAIT ignores RST (RFC 1337), rejects stale SYN, and recycles on fresh SYN.
+    const gap = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, 1001, srv_isn +% 1, net.TCP_ACK, "0123456789");
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, gap), 23_000);
+    try std.testing.expectEqual(net.TcpState.close_wait, st.conns[0].state);
+    // Force into TIME_WAIT directly to verify RFC 1337 + SYN recycling rules.
+    st.conns[0].state = .time_wait;
+    st.conns[0].state_enter_us = 24_000;
+    const tw_rcv = st.conns[0].rcv_nxt;
+    const tw_rst = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, tw_rcv, srv_isn +% 1, net.TCP_RST, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, tw_rst), 25_000);
+    try std.testing.expectEqual(net.TcpState.time_wait, st.conns[0].state);
+
+    const stale_syn = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, tw_rcv -% 5, 0, net.TCP_SYN, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, stale_syn), 26_000);
+    try std.testing.expectEqual(net.TcpState.time_wait, st.conns[0].state);
+
+    const fresh_syn = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, tw_rcv +% 100, 0, net.TCP_SYN, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, fresh_syn), 27_000);
+    try std.testing.expectEqual(net.TcpState.syn_rcvd, st.conns[0].state);
+
+    // 4. Failed initial FIN send retries on onTick and aborts slot if TX remains blocked past IDLE_TIMEOUT_US.
+    const srv_isn2 = net.rd32be(cap.last_buf[34 + 4 .. 34 + 8]);
+    const ack2 = buildTcpSeg(&seg, peer_ip, my_ip, 52000, 8080, tw_rcv +% 101, srv_isn2 +% 1, net.TCP_ACK, &.{});
+    st.onFrame(buildIpv4Frame(&fbuf, peer_mac, my_mac, peer_ip, my_ip, net.IP_PROTO_TCP, ack2), 28_000);
+    try std.testing.expectEqual(net.TcpState.established, st.conns[0].state);
+    cap.fail = true;
+    st.tcpClose(0, 30_000);
+    try std.testing.expectEqual(net.TcpState.fin_wait_1, st.conns[0].state);
+    try std.testing.expect(!st.conns[0].fin_sent);
+    _ = st.onTick(30_000 + net.IDLE_TIMEOUT_US);
+    try std.testing.expectEqual(net.TcpState.closed, st.conns[0].state);
+}
+
+test "JSON RFC 8259 surrogate pairs, invalid surrogates, control chars, and strict stop validation" {
+    var pbuf: [512]u8 = undefined;
+    var params: http.ApiParams = .{};
+
+    // Valid UTF-16 surrogate pair -> 4-byte UTF-8 U+1F600 (grinning face)
+    try std.testing.expect(http.parseCompletionsBody("{\"prompt\":\"Hi \\uD83D\\uDE00!\"}", &pbuf, &params));
+    try std.testing.expectEqualStrings("Hi \xf0\x9f\x98\x80!", pbuf[0..params.prompt_len]);
+
+    // Lone high surrogate, lone low surrogate, and mismatched high+non-low must fail
+    try std.testing.expect(!http.parseCompletionsBody("{\"prompt\":\"\\uD83D\"}", &pbuf, &params));
+    try std.testing.expect(!http.parseCompletionsBody("{\"prompt\":\"\\uDE00\"}", &pbuf, &params));
+    try std.testing.expect(!http.parseCompletionsBody("{\"prompt\":\"\\uD83D\\u0041\"}", &pbuf, &params));
+
+    // Unescaped ASCII control character (< 0x20) inside JSON string must fail
+    try std.testing.expect(!http.parseCompletionsBody("{\"prompt\":\"bad\x01ctrl\"}", &pbuf, &params));
+
+    // Overlong stop string (> MAX_STOP_LEN=64 bytes) and excess stop entries (> 4) must fail
+    try std.testing.expect(!http.parseCompletionsBody("{\"prompt\":\"ok\",\"stop\":[\"" ++ ("a" ** (http.MAX_STOP_LEN + 1)) ++ "\"]}", &pbuf, &params));
+    try std.testing.expect(!http.parseCompletionsBody("{\"prompt\":\"ok\",\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", &pbuf, &params));
+}

@@ -107,6 +107,8 @@ const REG_ICR_HI = 0x310;
 
 /// Send an IPI. `low` is the ICR low word (delivery mode, vector, level).
 pub fn sendIpi(dest_apic_id: u32, low: u32) void {
+    var pre: u32 = 0;
+    while (read(REG_ICR_LO) & 0x1000 != 0 and pre < 1_000_000) : (pre += 1) cpu.pause();
     write(REG_ICR_HI, dest_apic_id << 24);
     write(REG_ICR_LO, low);
     var n: u32 = 0;
